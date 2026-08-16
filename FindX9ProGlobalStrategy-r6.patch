@@ -1,0 +1,585 @@
+--- R5/module.prop+++ R6/module.prop@@ -1,6 +1,6 @@ id=FindX9ProOptimizer
+ name=Find X9 Pro Global Strategy - MTK Adaptive Bridge
+-version=1.0.0-global-strategy
+-versionCode=1000
++version=1.1.0-global-strategy-r6
++versionCode=1100
+ author=Codex
+-description=Adaptive MTK scene, node-map, FPSGO and memory guard with GPU DDR UFS probes and rollback
++description=Adaptive MTK scene, node-map, FPSGO and memory guard with verified app switching, GPU DDR UFS probes and rollback
+\n--- R5/README.md+++ R6/README.md@@ -1,4 +1,4 @@-# Find X9 Pro Global Strategy 1.0 — PLG110 / Dimensity
++# Find X9 Pro Global Strategy R6 — PLG110 / Dimensity
+ 
+ ## Purpose
+ 
+@@ -20,9 +20,18 @@   MBrain, ORMS, URCC and thermal service state. Existing FPSGO raw/display
+   nodes receive a short scene hint and are restored on transition.
+ - `resource_guard.sh` and `metrics.sh`: sample PSI, MemAvailable, SwapFree,
+-  ZRAM usage, reclaim counters, camera PSS, GPU load/frequency, DDR load and
+-  UFS I/O ticks. Reclaim protection enters only after consecutive threshold
+-  hits and returns after recovery samples.
++  ZRAM usage, reclaim counters, camera PSS, GPU load/frequency, the live MTK
++  thermal GPU/DDR nodes, DVFSRC OPP state, UFS monitor counters and the real
++  `sdc` block I/O ticks. Reclaim protection enters only after consecutive
++  threshold hits and returns after recovery samples.
++- `run_test.sh`: validates every launched stage by checking the resolved
++  activity and focused package. Disabled or unresolved configured packages are
++  replaced by an enabled launchable package, so after-camera and app-switch
++  A/B results are not silently recorded against the camera.
++- `app_sweep.sh`: enumerates every launchable package, records pre-launch,
++  active, post-switch and post-force-stop PSS/PSI/SwapFree/ZRAM/reclaim data,
++  and ranks the apps that approach the memory-pressure thresholds. It is an
++  analyzer pass and does not alter scheduler or thermal controls.
+ - `rollback.sh`: stops the controller and restores every saved node.
+ 
+ ## Control boundary
+@@ -47,5 +56,14 @@ 
+    `sh /data/adb/modules/FindX9ProOptimizer/scripts/rollback.sh`
+ 
++5. Sweep all launchable apps and locate the memory-retention boundary:
++
++   `sh /data/adb/modules/FindX9ProOptimizer/scripts/app_sweep.sh --run`
++
++   For a short smoke test use `APP_SWEEP_MAX_APPS=8`; the full run writes a
++   TSV summary and ranked report under `/data/adb/FindX9ProOptimizer/app_sweep/`.
++
+ The first A/B run should compare stock/smooth against `global_strategy` with
+-frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records.
++frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records. A run
++with a failed focus validation exits with status 3 and lists the invalid stage
++in `metadata.txt`.
+\n--- R5/scripts/app_sweep.sh+++ R6/scripts/app_sweep.sh@@ -0,0 +1,232 @@+#!/system/bin/sh
++
++# Read-only memory-retention sweep for every launchable package. It launches
++# apps only to measure focus, PSS, reclaim and post-switch retention; it does
++# not change scheduler, thermal, LMKD, ZRAM or vendor hint controls.
++SCRIPT_DIR=${0%/*}
++. "$SCRIPT_DIR/common.sh"
++
++ensure_root || exit 1
++
++SWEEP_ROOT=${SWEEP_ROOT:-$DATA_DIR/app_sweep}
++RUN_ID=${RUN_ID:-$(date '+%Y%m%d_%H%M%S')}
++OUT_DIR=${OUT_DIR:-$SWEEP_ROOT/$RUN_ID}
++HOLD_SEC=${APP_SWEEP_HOLD_SEC:-3}
++LAUNCH_WAIT_SEC=${APP_SWEEP_LAUNCH_WAIT_SEC:-2}
++RETURN_WAIT_SEC=${APP_SWEEP_RETURN_WAIT_SEC:-2}
++MAX_APPS=${APP_SWEEP_MAX_APPS:-0}
++USER_ONLY=${APP_SWEEP_USER_ONLY:-0}
++COMPONENTS_FILE="$OUT_DIR/launcher_components.txt"
++PACKAGES_FILE="$OUT_DIR/packages.txt"
++DISABLED_FILE="$OUT_DIR/disabled.txt"
++SUMMARY_FILE="$OUT_DIR/summary.tsv"
++REPORT_FILE="$OUT_DIR/report.txt"
++
++mkdir -p "$OUT_DIR" "$SWEEP_ROOT" 2>/dev/null
++
++log() { printf '[%s] %s\n' "$(ts)" "$*" | tee -a "$OUT_DIR/sweep.log"; }
++num() { printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'; }
++csv_has() {
++    list="$1"
++    want="$2"
++    old_ifs="$IFS"
++    IFS=','
++    for item in $list; do
++        [ "$item" = "$want" ] && { IFS="$old_ifs"; return 0; }
++    done
++    IFS="$old_ifs"
++    return 1
++}
++
++collect_packages() {
++    cmd package query-activities --brief \
++        -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null \
++        | awk '$1 ~ /^[A-Za-z0-9_.]+\/[^[:space:]]+$/ {print $1}' \
++        | sort -u > "$COMPONENTS_FILE"
++    if [ ! -s "$COMPONENTS_FILE" ]; then
++        : > "$COMPONENTS_FILE"
++        for pkg in $(pm list packages 2>/dev/null | sed 's/^package://'); do
++            activity=$(cmd package resolve-activity --brief "$pkg" 2>/dev/null \
++                | awk -v p="$pkg" '$0 ~ ("^" p "/") {print; exit}')
++            [ -n "$activity" ] && echo "$activity" >> "$COMPONENTS_FILE"
++        done
++        sort -u "$COMPONENTS_FILE" -o "$COMPONENTS_FILE"
++    fi
++    awk -F/ '{print $1}' "$COMPONENTS_FILE" | sort -u > "$PACKAGES_FILE.all"
++    if [ "$USER_ONLY" = 1 ]; then
++        pm list packages -3 2>/dev/null | sed 's/^package://' | sort -u > "$PACKAGES_FILE.user"
++        grep -Fxf "$PACKAGES_FILE.user" "$PACKAGES_FILE.all" > "$PACKAGES_FILE" 2>/dev/null || : > "$PACKAGES_FILE"
++    else
++        cp "$PACKAGES_FILE.all" "$PACKAGES_FILE"
++    fi
++    pm list packages -d 2>/dev/null | sed 's/^package://' | sort -u > "$DISABLED_FILE"
++    rm -f "$PACKAGES_FILE.all" "$PACKAGES_FILE.user" 2>/dev/null
++}
++
++component_for() {
++    pkg="$1"
++    awk -v p="$pkg" -F/ '$1 == p {print; exit}' "$COMPONENTS_FILE"
++}
++
++metric_field() {
++    line="$1"
++    key="$2"
++    printf '%s\n' "$line" | awk -v k="$key" '{for (i=1;i<=NF;i++) if ($i ~ ("^" k "=")) {sub("^" k "=", "", $i); print $i; exit}}'
++}
++
++pss_sum() {
++    pkg="$1"
++    total=0
++    for pid in $(pidof "$pkg" 2>/dev/null); do
++        value=$(awk '/^Pss:/ {print $2; exit}' "/proc/$pid/smaps_rollup" 2>/dev/null)
++        case "$value" in ''|*[!0-9]*) ;; *) total=$((total + value)) ;; esac
++    done
++    echo "$total"
++}
++
++sample() {
++    phase="$1"
++    pkg="$2"
++    component="$3"
++    launch_rc="$4"
++    expected="$5"
++    metric=$(sh "$SCRIPT_DIR/metrics.sh" --line 2>/dev/null | head -n 1)
++    focus_value=$(get_focus)
++    focus_pkg=$(printf '%s' "$focus_value" | cut -d/ -f1)
++    focus_valid=NA
++    [ "$phase" = launch ] && {
++        [ "$focus_pkg" = "$expected" ] && focus_valid=1 || focus_valid=0
++    }
++    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
++        "$INDEX" "$phase" "$pkg" "$component" "$launch_rc" "${focus_pkg:-NA}" \
++        "$focus_valid" "$(pss_sum "$pkg")" \
++        "$(metric_field "$metric" mem_available_kb)" \
++        "$(metric_field "$metric" swap_free_kb)" \
++        "$(metric_field "$metric" psi_mem_some)" \
++        "$(metric_field "$metric" psi_mem_full)" \
++        "$(metric_field "$metric" pswpout)" \
++        "$(metric_field "$metric" pgscan_direct)" \
++        "$(metric_field "$metric" oom_kill)" \
++        "$(metric_field "$metric" zram_used_pct)" >> "$CURRENT_FILE"
++}
++
++summarize() {
++    file="$1"
++    awk -F '\t' -v low_mem="${MEM_AVAILABLE_LOW_KB:-1048576}" \
++        -v low_swap="${SWAP_FREE_LOW_KB:-524288}" \
++        -v high_psi="${PSI_MEM_FULL_HIGH:-0.5}" \
++        -v high_zram="${ZRAM_USED_PCT_HIGH:-75}" '
++        NR == 1 {next}
++        function n(v) {return v ~ /^[0-9]+([.][0-9]+)?$/}
++        {
++            if ($2 == "pre") {pre_swap=$10; pre_scan=$14; pre_out=$13; pre_oom=$15}
++            if ($2 == "launch") {launch_rc=$5; launch_focus=$6; launch_valid=$7}
++            if (n($8) && ($8 + 0) > max_pss) max_pss=$8 + 0
++            if (n($9) && (!have_mem || ($9 + 0) < min_mem)) {min_mem=$9 + 0; have_mem=1}
++            if (n($10) && (!have_swap || ($10 + 0) < min_swap)) {min_swap=$10 + 0; have_swap=1}
++            if (n($12) && ($12 + 0) > max_psi) max_psi=$12 + 0
++            if (n($16) && ($16 + 0) > max_zram) max_zram=$16 + 0
++            if ($2 == "post_return") post_focus=$6
++            last_swap=$10; last_scan=$14; last_out=$13; last_oom=$15
++        }
++        END {
++            delta_swap=(n(last_swap) && n(pre_swap)) ? last_swap-pre_swap : "NA"
++            delta_scan=(n(last_scan) && n(pre_scan)) ? last_scan-pre_scan : "NA"
++            delta_out=(n(last_out) && n(pre_out)) ? last_out-pre_out : "NA"
++            delta_oom=(n(last_oom) && n(pre_oom)) ? last_oom-pre_oom : "NA"
++            status="PASS"
++            if (launch_rc != 0 || launch_valid != 1) status="FOCUS_FAIL"
++            if ((have_mem && min_mem < low_mem) || (have_swap && min_swap < low_swap) || max_psi > high_psi || max_zram > high_zram) status="MEM_PRESSURE"
++            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", \
++                $3, $4, launch_rc, launch_focus, max_pss+0, min_mem+0, min_swap+0, max_psi+0, max_zram+0, delta_swap, delta_scan, delta_out, status
++        }
++    ' "$file"
++}
++
++run_one() {
++    pkg="$1"
++    component="$2"
++    INDEX=$3
++    CURRENT_FILE="$OUT_DIR/app_${INDEX}.tsv"
++    printf 'seq\tphase\tpackage\tcomponent\tlaunch_rc\tfocus_pkg\tfocus_valid\tapp_pss_kb\tmem_available_kb\tswap_free_kb\tpsi_mem_some\tpsi_mem_full\tpswpout\tpgscan_direct\toom_kill\tzram_used_pct\n' > "$CURRENT_FILE"
++    input keyevent 3 >/dev/null 2>&1
++    sleep 1
++    am force-stop "$pkg" >/dev/null 2>&1
++    sample pre "$pkg" "$component" 0 "$pkg"
++    monkey -p "$pkg" 1 > "$OUT_DIR/monkey.log" 2>&1
++    launch_rc=$?
++    sleep "$LAUNCH_WAIT_SEC"
++    sample launch "$pkg" "$component" "$launch_rc" "$pkg"
++    i=0
++    while [ "$i" -lt "$HOLD_SEC" ]; do
++        sleep 1
++        sample hold "$pkg" "$component" "$launch_rc" "$pkg"
++        i=$((i + 1))
++    done
++    input keyevent 3 >/dev/null 2>&1
++    sleep "$RETURN_WAIT_SEC"
++    sample post_return "$pkg" "$component" "$launch_rc" "$pkg"
++    am force-stop "$pkg" >/dev/null 2>&1
++    sleep 1
++    sample post_force_stop "$pkg" "$component" "$launch_rc" "$pkg"
++    summarize "$CURRENT_FILE" >> "$SUMMARY_FILE"
++    rm -f "$CURRENT_FILE" 2>/dev/null
++}
++
++inventory() {
++    collect_packages
++    {
++        echo "generated=$(ts)"
++        echo "user_only=$USER_ONLY"
++        echo "launcher_components=$(wc -l < "$COMPONENTS_FILE" 2>/dev/null)"
++        echo "packages=$(wc -l < "$PACKAGES_FILE" 2>/dev/null)"
++        echo "disabled=$(wc -l < "$DISABLED_FILE" 2>/dev/null)"
++        echo "=== packages ==="
++        cat "$PACKAGES_FILE"
++        echo "=== components ==="
++        cat "$COMPONENTS_FILE"
++    } > "$OUT_DIR/inventory.txt"
++    cat "$OUT_DIR/inventory.txt"
++}
++
++run_sweep() {
++    collect_packages
++    printf 'package\tcomponent\tlaunch_rc\tlaunch_focus\tmax_app_pss_kb\tmin_mem_available_kb\tmin_swap_free_kb\tmax_psi_mem_full\tmax_zram_used_pct\tdelta_swap_free\tdelta_pgscan_direct\tdelta_pswpout\tstatus\n' > "$SUMMARY_FILE"
++    count=0
++    total=$(wc -l < "$PACKAGES_FILE" 2>/dev/null)
++    log "SWEEP start packages=$total hold_sec=$HOLD_SEC user_only=$USER_ONLY"
++    while read -r pkg; do
++        [ -n "$pkg" ] || continue
++        grep -Fqx "$pkg" "$DISABLED_FILE" 2>/dev/null && { log "SKIP disabled package=$pkg"; continue; }
++        csv_has "${APP_SWEEP_EXCLUDE_PACKAGES:-}" "$pkg" && { log "SKIP excluded package=$pkg"; continue; }
++        component=$(component_for "$pkg")
++        [ -n "$component" ] || { log "SKIP no_component package=$pkg"; continue; }
++        count=$((count + 1))
++        [ "$MAX_APPS" -gt 0 ] 2>/dev/null && [ "$count" -gt "$MAX_APPS" ] && break
++        log "APP $count package=$pkg component=$component"
++        run_one "$pkg" "$component" "$count"
++    done < "$PACKAGES_FILE"
++    {
++        echo "App sweep report"
++        echo "run_dir=$OUT_DIR"
++        echo "generated=$(ts)"
++        echo "tested=$count"
++        echo
++        echo "=== pressure/retention candidates ==="
++        awk -F '\t' 'NR == 1 || $13 != "PASS"' "$SUMMARY_FILE" | sort -t "$(printf '\t')" -k13,13 -k5,5nr
++        echo
++        echo "=== highest PSS ==="
++        { head -n 1 "$SUMMARY_FILE"; tail -n +2 "$SUMMARY_FILE" | sort -t "$(printf '\t')" -k5,5nr | head -n 20; }
++        echo
++        echo "=== lowest MemAvailable ==="
++        { head -n 1 "$SUMMARY_FILE"; tail -n +2 "$SUMMARY_FILE" | sort -t "$(printf '\t')" -k6,6n | head -n 20; }
++    } > "$REPORT_FILE"
++    log "SWEEP complete tested=$count summary=$SUMMARY_FILE report=$REPORT_FILE"
++    cat "$REPORT_FILE"
++}
++
++case "$1" in
++    --inventory) inventory ;;
++    --run|"") run_sweep ;;
++    *) echo "usage: $0 --inventory | --run" >&2; exit 2 ;;
++esac
+\n--- R5/scripts/global_report.sh+++ R6/scripts/global_report.sh@@ -11,6 +11,12 @@     echo
+     echo "=== stage timeline ==="
+     cat "$RUN_DIR/stages.log" 2>/dev/null
++    echo
++    echo "=== launch validation ==="
++    cat "$RUN_DIR/validation.log" 2>/dev/null
++    echo
++    echo "=== selected packages ==="
++    grep -E '^(requested_app_|selected_app_|invalid_stages=)' "$RUN_DIR/metadata.txt" 2>/dev/null
+     echo
+     echo "=== controller events ==="
+     grep -E 'SCENE|POST_CAMERA|MEM_STATE|ENGINE' "$DATA_DIR/logs/global_controller.log" 2>/dev/null | tail -n 160
+@@ -26,5 +32,8 @@     echo
+     echo "=== final nodes ==="
+     find "$RUN_DIR" -name final_nodes.txt -o -name after_rollback.txt | while read -r f; do echo "--- $f"; cat "$f"; done
++    echo
++    echo "=== hardware observation samples ==="
++    grep -h -E 'gpu_info_raw=|gpu_freq_raw=|gpu_limit=|ddr_data_rate_mbps=|dvfsrc_curr_|ufs_monitor_enable=|sdc=' "$RUN_DIR"/resource.log "$RUN_DIR"/resource.txt "$RUN_DIR"/stages/*/resource.txt 2>/dev/null | tail -n 120
+ } > "$OUT" 2>&1
+ cat "$OUT"
+\n--- R5/scripts/memory_monitor.sh+++ R6/scripts/memory_monitor.sh@@ -7,6 +7,7 @@ 
+ write_counters() {
+     out="$1"
++    {
+     memavail=$(get_meminfo_value MemAvailable)
+     swaptotal=$(get_meminfo_value SwapTotal)
+     swapfree=$(get_meminfo_value SwapFree)
+@@ -21,7 +22,8 @@     if [ -f /sys/block/zram0/mm_stat ]; then
+         awk '{printf "zram_orig_data_kb\t%d\nzram_compr_data_kb\t%d\nzram_mem_used_kb\t%d\n", $1/1024, $2/1024, $3/1024}' /sys/block/zram0/mm_stat
+     fi
+-} > "$out"
++    } > "$out"
++}
+ 
+ snapshot() {
+     dir="${1:-$snapshot_dir}"
+\n--- R5/scripts/metrics.sh+++ R6/scripts/metrics.sh@@ -41,6 +41,17 @@     done
+ }
+ 
++compact_value() {
++    path="$1"
++    [ -f "$path" ] || return 1
++    awk '{gsub(/[ \t\r]/, "_"); if (NR > 1) printf "_"; printf "%s", $0}' "$path" 2>/dev/null
++}
++
++value_or_na() {
++    value="$1"
++    [ -n "$value" ] && printf '%s' "$value" || printf 'NA'
++}
++
+ gpu_busy() {
+     first_value \
+         /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage \
+@@ -51,9 +62,22 @@ 
+ gpu_freq() {
+     first_value \
++        /sys/kernel/thermal/gpu_freq \
+         /sys/class/kgsl/kgsl-3d0/gpuclk \
+         /sys/class/devfreq/*gpu*/cur_freq \
+         /sys/class/devfreq/*mali*/cur_freq
++}
++
++gpu_info_raw() { compact_value /sys/kernel/thermal/gpu_info; }
++gpu_freq_raw() { compact_value /sys/kernel/thermal/gpu_freq; }
++gpu_atc_raw() { compact_value /sys/kernel/thermal/gpu_atc; }
++gpu_limit() { compact_value /sys/kernel/thermal/is_gpu_limit; }
++ddr_data_rate() { compact_value /sys/kernel/thermal/dram_data_rate; }
++
++dvfsrc_dump_value() {
++    key="$1"
++    awk -v k="$key" '$1 == k {print $3; exit}' \
++        /sys/devices/platform/soc/1c100000.dvfsrc/1c100000.dvfsrc:dvfsrc-helper/dvfsrc_dump 2>/dev/null
+ }
+ 
+ ddr_busy() {
+@@ -67,10 +91,18 @@     for path in /sys/block/*/stat; do
+         [ -f "$path" ] || continue
+         name=$(basename "$(dirname "$path")")
+-        case "$name" in mmcblk*|sda|sdb|ufs*)
++        case "$name" in mmcblk*|sda|sdb|sdc|ufs*)
+             awk -v n="$name" '{print n "=" $10}' "$path" 2>/dev/null
+             ;;
+         esac
++    done
++}
++
++ufs_monitor_line() {
++    base=/sys/devices/platform/soc/16810000.ufshci/monitor
++    for name in monitor_enable read_nr_requests read_total_busy read_req_latency_min read_req_latency_avg read_req_latency_max write_nr_requests write_total_busy write_req_latency_min write_req_latency_avg write_req_latency_max; do
++        value=$(compact_value "$base/$name")
++        printf 'ufs_%s=%s ' "$name" "$(value_or_na "$value")"
+     done
+ }
+ 
+@@ -88,7 +120,10 @@ line() {
+     focus_value=$(focus)
+     focus_pkg=$(printf '%s' "$focus_value" | cut -d/ -f1)
+-    echo "ts=$(date +%s) focus=$focus_value focus_pss_kb=$(pss_for "$focus_pkg") mem_available_kb=$(meminfo MemAvailable) swap_free_kb=$(meminfo SwapFree) swap_total_kb=$(meminfo SwapTotal) pgscan_kswapd=$(vmstat pgscan_kswapd) pgscan_direct=$(vmstat pgscan_direct) pgsteal_kswapd=$(vmstat pgsteal_kswapd) pgsteal_direct=$(vmstat pgsteal_direct) pswpin=$(vmstat pswpin) pswpout=$(vmstat pswpout) oom_kill=$(vmstat oom_kill) psi_mem_some=$(psi some /proc/pressure/memory) psi_mem_full=$(psi full /proc/pressure/memory) psi_io_some=$(psi some /proc/pressure/io) psi_cpu_some=$(psi some /proc/pressure/cpu) gpu_busy=$(gpu_busy) gpu_freq=$(gpu_freq) ddr_busy=$(ddr_busy) camera_pss_kb=$(pss_for "$CAMERA_PACKAGE") $(zram_stats)"
++    gpu_busy_value=$(gpu_busy)
++    gpu_freq_value=$(gpu_freq)
++    ddr_busy_value=$(ddr_busy)
++    echo "ts=$(date +%s) focus=$focus_value focus_pss_kb=$(value_or_na "$(pss_for "$focus_pkg")") mem_available_kb=$(value_or_na "$(meminfo MemAvailable)") swap_free_kb=$(value_or_na "$(meminfo SwapFree)") swap_total_kb=$(value_or_na "$(meminfo SwapTotal)") pgscan_kswapd=$(value_or_na "$(vmstat pgscan_kswapd)") pgscan_direct=$(value_or_na "$(vmstat pgscan_direct)") pgsteal_kswapd=$(value_or_na "$(vmstat pgsteal_kswapd)") pgsteal_direct=$(value_or_na "$(vmstat pgsteal_direct)") pswpin=$(value_or_na "$(vmstat pswpin)") pswpout=$(value_or_na "$(vmstat pswpout)") oom_kill=$(value_or_na "$(vmstat oom_kill)") psi_mem_some=$(value_or_na "$(psi some /proc/pressure/memory)") psi_mem_full=$(value_or_na "$(psi full /proc/pressure/memory)") psi_io_some=$(value_or_na "$(psi some /proc/pressure/io)") psi_cpu_some=$(value_or_na "$(psi some /proc/pressure/cpu)") gpu_busy=$(value_or_na "$gpu_busy_value") gpu_freq=$(value_or_na "$gpu_freq_value") ddr_busy=$(value_or_na "$ddr_busy_value") camera_pss_kb=$(value_or_na "$(pss_for "$CAMERA_PACKAGE")") gpu_info_raw=$(value_or_na "$(gpu_info_raw)") gpu_freq_raw=$(value_or_na "$(gpu_freq_raw)") gpu_atc_raw=$(value_or_na "$(gpu_atc_raw)") gpu_limit=$(value_or_na "$(gpu_limit)") ddr_data_rate_mbps=$(value_or_na "$(ddr_data_rate)") dvfsrc_curr_dvfs_opp=$(value_or_na "$(dvfsrc_dump_value CURR_DVFS_OPP)") dvfsrc_curr_dram_opp=$(value_or_na "$(dvfsrc_dump_value CURR_DRAM_OPP)") dvfsrc_curr_emi_opp=$(value_or_na "$(dvfsrc_dump_value CURR_EMI_OPP)") $(zram_stats) $(ufs_monitor_line)"
+     ufs_io_ticks
+ }
+ 
+@@ -109,6 +144,21 @@         cat /sys/block/zram0/mm_stat /sys/block/zram0/io_stat /sys/block/zram0/disksize 2>/dev/null
+         echo "=== ufs stat ==="
+         ufs_io_ticks
++        echo "=== gpu/ddr/ufs nodes ==="
++        for p in \
++            /sys/kernel/thermal/gpu_info \
++            /sys/kernel/thermal/gpu_freq \
++            /sys/kernel/thermal/gpu_atc \
++            /sys/kernel/thermal/is_gpu_limit \
++            /sys/kernel/thermal/dram_data_rate \
++            /sys/devices/platform/soc/1c100000.dvfsrc/1c100000.dvfsrc:dvfsrc-helper/dvfsrc_dump \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/monitor_enable \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/read_total_busy \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/read_req_latency_avg \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/write_total_busy \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/write_req_latency_avg; do
++            if [ -f "$p" ]; then echo "--- $p"; cat "$p" 2>/dev/null; else echo "--- $p=MISSING"; fi
++        done
+     } > "$dir/resource.txt" 2>&1
+ }
+ 
+\n--- R5/scripts/run_test.sh+++ R6/scripts/run_test.sh@@ -21,6 +21,59 @@ echo "mode=$MODE" >> "$RUN_DIR/metadata.txt"
+ 
+ log_line "ANALYZER start mode=$MODE run_dir=$RUN_DIR"
++
++is_disabled() {
++    pkg="$1"
++    pm list packages -d 2>/dev/null | grep -Fqx "package:$pkg"
++}
++
++resolve_activity() {
++    pkg="$1"
++    cmd package resolve-activity --brief "$pkg" 2>/dev/null \
++        | awk -v p="$pkg" '$0 ~ ("^" p "/") {print; exit}'
++}
++
++select_launchable() {
++    requested="$1"
++    exclude="$2"
++    for candidate in "$requested" "$APP_A_PACKAGE" "$APP_B_PACKAGE" com.tencent.mm com.android.settings com.android.contacts; do
++        [ -n "$candidate" ] || continue
++        [ "$candidate" = "$exclude" ] && continue
++        [ "$candidate" = "$CAMERA_PACKAGE" ] && continue
++        is_disabled "$candidate" && continue
++        activity=$(resolve_activity "$candidate")
++        [ -n "$activity" ] || continue
++        printf '%s' "$candidate"
++        return 0
++    done
++    return 1
++}
++
++LAST_LAUNCH_RC=0
++LAST_LAUNCH_PACKAGE=''
++LAST_LAUNCH_FOCUS=''
++INVALID_STAGES=''
++
++launch_app() {
++    pkg="$1"
++    LAST_LAUNCH_RC=0
++    LAST_LAUNCH_PACKAGE="$pkg"
++    LAST_LAUNCH_FOCUS=''
++    [ -n "$pkg" ] || return 0
++    input keyevent 3 >> "$RUN_DIR/logs/launch.log" 2>&1
++    sleep 1
++    am force-stop "$pkg" >> "$RUN_DIR/logs/launch.log" 2>&1
++    monkey -p "$pkg" 1 >> "$RUN_DIR/logs/monkey.log" 2>&1
++    monkey_rc=$?
++    sleep 2
++    LAST_LAUNCH_FOCUS=$(get_focus)
++    focus_pkg=$(printf '%s' "$LAST_LAUNCH_FOCUS" | cut -d/ -f1)
++    if [ "$monkey_rc" -ne 0 ] || [ "$focus_pkg" != "$pkg" ]; then
++        LAST_LAUNCH_RC=2
++    fi
++    echo "requested=$pkg monkey_rc=$monkey_rc focus=$LAST_LAUNCH_FOCUS focus_pkg=$focus_pkg valid=$([ "$LAST_LAUNCH_RC" -eq 0 ] && echo 1 || echo 0)" >> "$RUN_DIR/logs/launch.log"
++    return "$LAST_LAUNCH_RC"
++}
+ 
+ sample_once() {
+     stage="$1"
+@@ -50,21 +103,31 @@     } >> "$RUN_DIR/frame.log" 2>&1
+ }
+ 
+-launch_app() {
+-    pkg="$1"
+-    [ -n "$pkg" ] || return 0
+-    monkey -p "$pkg" 1 >> "$RUN_DIR/logs/monkey.log" 2>&1
+-    sleep 2
+-}
+-
+ run_stage() {
+     name="$1"
+     seconds="$2"
+     pkg="$3"
+     dir="$RUN_DIR/stages/$name"
+     mkdir -p "$dir" 2>/dev/null
+-    launch_app "$pkg"
+-    echo "stage=$name start=$(ts) seconds=$seconds package=${pkg:-none}" >> "$RUN_DIR/stages.log"
++    if [ -n "$pkg" ]; then
++        launch_app "$pkg"
++        launch_rc=$LAST_LAUNCH_RC
++        stage_package=$LAST_LAUNCH_PACKAGE
++        stage_focus=$LAST_LAUNCH_FOCUS
++    else
++        input keyevent 3 >> "$RUN_DIR/logs/launch.log" 2>&1
++        sleep 1
++        launch_rc=0
++        stage_package='none'
++        stage_focus=$(get_focus)
++    fi
++    echo "stage=$name start=$(ts) seconds=$seconds requested_package=${pkg:-none} resolved_package=${stage_package:-none} launch_rc=$launch_rc focus=$stage_focus" >> "$RUN_DIR/stages.log"
++    if [ "$launch_rc" -ne 0 ]; then
++        if [ -n "$INVALID_STAGES" ]; then INVALID_STAGES="$INVALID_STAGES,$name"; else INVALID_STAGES="$name"; fi
++        echo "stage=$name validation=FAIL requested_package=${pkg:-none} resolved_package=${stage_package:-none} focus=$stage_focus launch_rc=$launch_rc" >> "$RUN_DIR/validation.log"
++    else
++        echo "stage=$name validation=PASS requested_package=${pkg:-none} resolved_package=${stage_package:-none} focus=$stage_focus" >> "$RUN_DIR/validation.log"
++    fi
+     start=$(date +%s)
+     while :; do
+         now=$(date +%s)
+@@ -87,16 +150,24 @@ if [ "$MODE" = stage ]; then
+     run_stage "$STAGE_NAME" "${STAGE_SEC:-30}" ""
+ else
++    APP_A_RUN_PACKAGE=$(select_launchable "$APP_A_PACKAGE" "" 2>/dev/null)
++    APP_B_RUN_PACKAGE=$(select_launchable "$APP_B_PACKAGE" "$APP_A_RUN_PACKAGE" 2>/dev/null)
++    echo "requested_app_a=$APP_A_PACKAGE" >> "$RUN_DIR/metadata.txt"
++    echo "selected_app_a=${APP_A_RUN_PACKAGE:-none}" >> "$RUN_DIR/metadata.txt"
++    echo "requested_app_b=$APP_B_PACKAGE" >> "$RUN_DIR/metadata.txt"
++    echo "selected_app_b=${APP_B_RUN_PACKAGE:-none}" >> "$RUN_DIR/metadata.txt"
+     run_stage desktop "$DESKTOP_SEC" ""
+     run_stage camera "$CAMERA_SEC" "$CAMERA_PACKAGE"
+-    run_stage after_camera "$AFTER_CAMERA_SEC" "$APP_A_PACKAGE"
+-    run_stage app_a "$APP_A_SEC" "$APP_A_PACKAGE"
+-    run_stage app_b "$APP_B_SEC" "$APP_B_PACKAGE"
++    run_stage after_camera "$AFTER_CAMERA_SEC" "$APP_A_RUN_PACKAGE"
++    run_stage app_a "$APP_A_SEC" "$APP_A_RUN_PACKAGE"
++    run_stage app_b "$APP_B_SEC" "$APP_B_RUN_PACKAGE"
+ fi
+ 
+ capture_logcat "$RUN_DIR/logs/logcat.txt"
++echo "invalid_stages=${INVALID_STAGES:-none}" >> "$RUN_DIR/metadata.txt"
+ echo "end=$(ts)" >> "$RUN_DIR/metadata.txt"
+ sh "$SCRIPT_DIR/report.sh" "$RUN_DIR" > "$RUN_DIR/report.txt" 2>&1
+ log_line "ANALYZER complete report=$RUN_DIR/report.txt"
+ rm -f "$DATA_DIR/run.pid" 2>/dev/null
+ echo "$RUN_DIR"
++[ -z "$INVALID_STAGES" ] || exit 3
+\n--- R5/scripts/stack_probe.sh+++ R6/scripts/stack_probe.sh@@ -32,12 +32,50 @@             /sys/kernel/fpsgo/fbt/rescue_enable; do
+             if [ -e "$p" ]; then echo "$p=$(cat "$p" 2>/dev/null)"; else echo "$p=MISSING"; fi
+         done
++        echo "=== gpu/ddr/ufs observation nodes ==="
++        for p in \
++            /sys/kernel/thermal/gpu_info \
++            /sys/kernel/thermal/gpu_freq \
++            /sys/kernel/thermal/gpu_atc \
++            /sys/kernel/thermal/is_gpu_limit \
++            /sys/kernel/thermal/dram_data_rate \
++            /sys/devices/platform/soc/1c100000.dvfsrc/1c100000.dvfsrc:dvfsrc-helper/dvfsrc_dump \
++            /sys/devices/platform/soc/1c100000.dvfsrc/1c100000.dvfsrc:dvfsrc-helper/dvfsrc_ddr_opp_table \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/monitor_enable \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/read_nr_requests \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/read_total_busy \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/read_req_latency_avg \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/write_nr_requests \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/write_total_busy \
++            /sys/devices/platform/soc/16810000.ufshci/monitor/write_req_latency_avg; do
++            if [ -e "$p" ]; then echo "--- $p"; cat "$p" 2>/dev/null; else echo "--- $p=MISSING"; fi
++        done
+         echo "=== cpu policies ==="
+         for p in /sys/devices/system/cpu/cpufreq/policy*; do
+             [ -d "$p" ] || continue
+             echo "--- $p"
+             for f in related_cpus scaling_governor scaling_min_freq scaling_max_freq scaling_cur_freq; do
+                 echo -n "$f="; cat "$p/$f" 2>/dev/null
++            done
++        done
++        echo "=== key task placement (read-only) ==="
++        for proc in surfaceflinger cameraserver camerahalserver com.oplus.camera system_server; do
++            for pid in $(pidof "$proc" 2>/dev/null); do
++                echo "--- process=$proc pid=$pid"
++                awk '/^(Name|State|Cpus_allowed_list):/ {print}' "/proc/$pid/status" 2>/dev/null
++                printf 'cpuset='; cat "/proc/$pid/cpuset" 2>/dev/null
++                for task in /proc/$pid/task/*; do
++                    [ -f "$task/comm" ] || continue
++                    name=$(cat "$task/comm" 2>/dev/null)
++                    case "$name" in
++                        RenderThread|SurfaceFlinger|Binder:*|Camera*|cameraserver*)
++                            tid=${task##*/}
++                            printf 'thread=%s tid=%s cpuset=' "$name" "$tid"
++                            cat "/proc/$pid/task/$tid/cpuset" 2>/dev/null
++                            awk '/^Cpus_allowed_list:/ {print}' "/proc/$pid/task/$tid/status" 2>/dev/null
++                            ;;
++                    esac
++                done
+             done
+         done
+         echo "=== resource line ==="
+\n

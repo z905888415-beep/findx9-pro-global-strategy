@@ -7,6 +7,7 @@ snapshot_dir="$RUN_DIR/memory_snapshot"
 
 write_counters() {
     out="$1"
+    {
     memavail=$(get_meminfo_value MemAvailable)
     swaptotal=$(get_meminfo_value SwapTotal)
     swapfree=$(get_meminfo_value SwapFree)
@@ -21,7 +22,8 @@ write_counters() {
     if [ -f /sys/block/zram0/mm_stat ]; then
         awk '{printf "zram_orig_data_kb\t%d\nzram_compr_data_kb\t%d\nzram_mem_used_kb\t%d\n", $1/1024, $2/1024, $3/1024}' /sys/block/zram0/mm_stat
     fi
-} > "$out"
+    } > "$out"
+}
 
 snapshot() {
     dir="${1:-$snapshot_dir}"

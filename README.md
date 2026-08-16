@@ -1,10 +1,10 @@
-# Find X9 Pro Global Strategy R5
+# Find X9 Pro Global Strategy R6
 
 针对 MTK 三簇 Android 设备的 KernelSU/Magisk 模块。R5 的目标不是把 12GB 伪装成更大内存，而是把前台调度、场景策略、内存回收和厂商性能服务连接成一套可观测、可回滚的策略。
 
 ## 一眼看懂的对比
 
-| 维度 | 当前系统/对照结论 | R5 的处理 | 结果/验证 |
+| 维度 | 当前系统/对照结论 | R6 的处理 | 结果/验证 |
 |---|---|---|---|
 | CPU 平台 | MTK 使用 FPSGO、MBrain、ORMS、URCC 等链路；高通配置需要经过平台转换 | 保留 MTK 原生服务，只在真实节点上做桥接 | 服务状态、节点值写入均记录 |
 | policy 映射 | 配置逻辑编号与实机 policy 编号不一致 | `policy1 → policy0`、`policy2 → policy4`、`policy3 → policy7` | 实机枚举确认 |
@@ -12,7 +12,10 @@
 | 触控与 CPU ramp | 触控后升频响应和渲染线程缺少统一入口 | 触控探测 → uclamp → sugov_ext 瞬时 ramp → FPSGO 场景提示 | `touch_scroll` 实机写入成功 |
 | FPSGO / MBrain / ORMS | 厂商服务各自运行，外部参数不应粗暴覆盖 | 探测服务状态，只使用存在的 FPSGO raw/display 节点，并在场景切换后恢复 | 服务均为 running |
 | 内存回收 | 固定修改 swappiness 不能反映 PSI、ZRAM 和 reclaim 压力 | 综合 MemAvailable、SwapFree、PSI、ZRAM、camera PSS、pgscan_direct；连续阈值后才进入保护 | `NORMAL` / `RECLAIM_STORM` 状态机 |
-| GPU / DDR / UFS | 卡顿来源可能是 GPU、内存带宽或 I/O，不能只看 CPU | 分类为 `GPU_BOUND`、`IO_BOUND`、`CPU_BOUND`、`BALANCED` | 当前设备 GPU/DDR 节点为空，UFS 统计仍采集 |
+| GPU / DDR / UFS | 卡顿来源可能是 GPU、内存带宽或 I/O，不能只看 CPU | 分类为 `GPU_BOUND`、`IO_BOUND`、`CPU_BOUND`、`BALANCED`；读取 MTK thermal GPU、DDR、DVFSRC、UFS monitor 和 sdc | 实机读到 `gpu_info`、`dram_data_rate`、`CURR_*_OPP`、UFS counters、`sdc` ticks |
+| 应用切换测试 | 测试包可能 disabled 或启动后焦点仍停在相机 | 解析可启动 activity，启动后验证 focused package；失败阶段退出 3 | R6 smoke 5/5 阶段聚焦 PASS |
+| 全量应用内存 | 单一相机链路不能定位所有 APP 的 PSS/回收边界 | `app_sweep.sh` 扫描全部 launchable package，记录 active/return/force-stop 四个点并排名 | 实机 inventory：117 activities、115 packages、3 disabled |
+| 线程落核 | 只看 policy 频率无法确认 UI/相机是否跑错核 | stack probe 只读记录 RenderThread、SurfaceFlinger、camera/HAL、Binder 进程的 cpuset 与 allowed list | 进入每个场景快照，不改全局 cpuset |
 | 温控 | 温控不是卡顿优化对象 | 保留 thermald、thermal_core 和硬件温控边界 | 实机均为 `running` |
 | 回滚 | 修改 sysfs 后容易遗留状态 | 保存原值，候选结束自动恢复；失败路径也执行回滚 | A/B 基线与候选均退出 0 |
 
@@ -32,7 +35,7 @@
 
 ## 安装与回滚
 
-1. 在 KernelSU/SukiSU UI 安装 `FindX9ProGlobalStrategy-1.0.0-r5.zip`。
+1. 在 KernelSU/SukiSU UI 安装 `FindX9ProGlobalStrategy-1.1.0-r6-final.zip`。
 2. 重启后执行：
 
    ```sh
@@ -48,8 +51,9 @@
 ## 目录
 
 - `FindX9ProGlobalStrategy/`：模块源码
-- `FindX9ProGlobalStrategy-1.0.0-r5.zip`：可安装包
-- `FindX9ProGlobalStrategy.patch`：相对原始 Global 候选的差分
+- `FindX9ProGlobalStrategy-1.1.0-r6-final.zip`：可安装包
+- `FindX9ProGlobalStrategy-r6.patch`：相对 R5 候选的差分
+- `scripts/app_sweep.sh`：全量 APP 内存留存/回收扫描器
 - `docs/COMPARISON.md`：详细对比表和边界
 - `docs/VERIFICATION.md`：实机验证摘要
 
@@ -59,5 +63,6 @@
 - 资源分类：`BALANCED`。
 - 内存状态：`NORMAL`。
 - `thermald`、`thermal_core`：`running`。
-- 设备验证：`GLOBAL_STRATEGY_DEVICE_VERIFICATION=PASS`。
-- R5 SHA-256：`97F872E3600F43085F8626E591DE697CEC36B7F0B8B4CE34CB10E2A9598C3BF2`。
+- 设备验证：R6 shell syntax PASS；短时桌面→相机→抖音→微信切换 5/5 聚焦 PASS。
+- GPU/DDR：`gpu_info=29308,1716000,260000`、`dram_data_rate=1536`、`CURR_DRAM_OPP=8`（只读观测）。
+- R6 package SHA-256：`DFD8462DA7718C07D5F75DFEA3CC24F91922AB61B6BE184DEC3CC1E0F6607D4F`。

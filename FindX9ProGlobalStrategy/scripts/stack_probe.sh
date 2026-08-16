@@ -32,12 +32,50 @@ probe() {
             /sys/kernel/fpsgo/fbt/rescue_enable; do
             if [ -e "$p" ]; then echo "$p=$(cat "$p" 2>/dev/null)"; else echo "$p=MISSING"; fi
         done
+        echo "=== gpu/ddr/ufs observation nodes ==="
+        for p in \
+            /sys/kernel/thermal/gpu_info \
+            /sys/kernel/thermal/gpu_freq \
+            /sys/kernel/thermal/gpu_atc \
+            /sys/kernel/thermal/is_gpu_limit \
+            /sys/kernel/thermal/dram_data_rate \
+            /sys/devices/platform/soc/1c100000.dvfsrc/1c100000.dvfsrc:dvfsrc-helper/dvfsrc_dump \
+            /sys/devices/platform/soc/1c100000.dvfsrc/1c100000.dvfsrc:dvfsrc-helper/dvfsrc_ddr_opp_table \
+            /sys/devices/platform/soc/16810000.ufshci/monitor/monitor_enable \
+            /sys/devices/platform/soc/16810000.ufshci/monitor/read_nr_requests \
+            /sys/devices/platform/soc/16810000.ufshci/monitor/read_total_busy \
+            /sys/devices/platform/soc/16810000.ufshci/monitor/read_req_latency_avg \
+            /sys/devices/platform/soc/16810000.ufshci/monitor/write_nr_requests \
+            /sys/devices/platform/soc/16810000.ufshci/monitor/write_total_busy \
+            /sys/devices/platform/soc/16810000.ufshci/monitor/write_req_latency_avg; do
+            if [ -e "$p" ]; then echo "--- $p"; cat "$p" 2>/dev/null; else echo "--- $p=MISSING"; fi
+        done
         echo "=== cpu policies ==="
         for p in /sys/devices/system/cpu/cpufreq/policy*; do
             [ -d "$p" ] || continue
             echo "--- $p"
             for f in related_cpus scaling_governor scaling_min_freq scaling_max_freq scaling_cur_freq; do
                 echo -n "$f="; cat "$p/$f" 2>/dev/null
+            done
+        done
+        echo "=== key task placement (read-only) ==="
+        for proc in surfaceflinger cameraserver camerahalserver com.oplus.camera system_server; do
+            for pid in $(pidof "$proc" 2>/dev/null); do
+                echo "--- process=$proc pid=$pid"
+                awk '/^(Name|State|Cpus_allowed_list):/ {print}' "/proc/$pid/status" 2>/dev/null
+                printf 'cpuset='; cat "/proc/$pid/cpuset" 2>/dev/null
+                for task in /proc/$pid/task/*; do
+                    [ -f "$task/comm" ] || continue
+                    name=$(cat "$task/comm" 2>/dev/null)
+                    case "$name" in
+                        RenderThread|SurfaceFlinger|Binder:*|Camera*|cameraserver*)
+                            tid=${task##*/}
+                            printf 'thread=%s tid=%s cpuset=' "$name" "$tid"
+                            cat "/proc/$pid/task/$tid/cpuset" 2>/dev/null
+                            awk '/^Cpus_allowed_list:/ {print}' "/proc/$pid/task/$tid/status" 2>/dev/null
+                            ;;
+                    esac
+                done
             done
         done
         echo "=== resource line ==="

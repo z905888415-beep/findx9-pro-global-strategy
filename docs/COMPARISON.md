@@ -1,8 +1,8 @@
-# 当前系统 vs R5：详细对比
+# 当前系统 vs R6：详细对比
 
 ## 结论
 
-当前卡顿不应只归因于 12GB RAM。现有系统的关键问题更接近：MTK 三簇实际节点、场景切换、FPSGO 链路和内存回收之间缺少一层统一策略。R5 采用“观测 → 分类 → 场景动作 → 自动恢复”的方式，不复制高通专用配置，也不关闭硬件温控。
+当前卡顿不应只归因于 12GB RAM。现有系统的关键问题更接近：MTK 三簇实际节点、场景切换、FPSGO 链路和内存回收之间缺少一层统一策略。R6 采用“观测 → 分类 → 场景动作 → 自动恢复”的方式，并增加全量 APP 留存扫描；不复制高通专用配置，也不关闭硬件温控。
 
 ## 1. 平台与节点
 
@@ -11,7 +11,8 @@
 | CPU policy | 配置逻辑 policy 编号和运行时编号存在偏差 | 运行时发现 policy0/4/7 |
 | 逻辑映射 | `policy1/2/3` 需要通过运行时路径解析 | `policy1→policy0`、`policy2→policy4`、`policy3→policy7` |
 | sugov_ext | 节点存在性和值可能随内核变化 | 先探测、只写可写节点、保存并恢复原值 |
-| CPU 频率上下限 | 直接固定 min/max 容易制造发热和功耗 | R5 保持 vendor 频率边界，只调整前台 uclamp 和瞬时 ramp |
+| CPU 频率上下限 | 直接固定 min/max 容易制造发热和功耗 | R6 保持 vendor 频率边界，只调整前台 uclamp 和瞬时 ramp |
+| 线程落核 | 跑错核与频率不足需要区分 | 只读记录关键进程/线程 cpuset、`Cpus_allowed_list`、policy 驻留；不改全局 cpuset |
 
 ## 2. 场景状态机
 
@@ -51,9 +52,32 @@ PSI CPU 高        → CPU_BOUND
 其他              → BALANCED
 ```
 
-GPU/DDR 只读取已知节点；当前实机没有可读 GPU/DDR 观测路径，因此 R5 不伪造数值、不强行写入未知节点。UFS block 统计和 I/O PSI 继续进入报告。
+GPU/DDR 只读取已知节点；R6 实机已确认并读取：
 
-## 5. A/B 与回滚
+```text
+/sys/kernel/thermal/gpu_info
+/sys/kernel/thermal/gpu_freq
+/sys/kernel/thermal/dram_data_rate
+/sys/devices/platform/soc/1c100000.dvfsrc/.../dvfsrc_dump
+/sys/devices/platform/soc/16810000.ufshci/monitor/*
+/sys/block/sdc/stat
+```
+
+这些值目前用于证据和分类边界，不写 GPU/DDR/UFS 频率或限制。
+
+## 5. 全量 APP 内存扫描
+
+`app_sweep.sh` 首先用 `MAIN/LAUNCHER` inventory，随后对每个未 disabled 的包执行：
+
+```text
+pre → launch → active hold → return to launcher → force-stop
+```
+
+每个包记录 PSS、MemAvailable、SwapFree、PSI memory、ZRAM 使用率、pgscan、pswpout、OOM kill 计数和焦点校验。报告按最高 PSS、最低 MemAvailable 和 `MEM_PRESSURE/FOCUS_FAIL` 排名；扫描本身不改调度策略。
+
+实机 inventory 已确认 117 个 launcher activities、115 个 package、3 个 disabled package；3 包 smoke 扫描中最高 PSS 约 759 MB，未触发内存压力阈值。
+
+## 6. A/B 与回滚
 
 ```text
 baseline:  desktop 30s → camera 30s → after-camera 10s → app A 20s → app B 20s
@@ -62,7 +86,7 @@ rollback:  恢复所有保存节点
 restore:   恢复原有 global 运行态
 ```
 
-完整执行结果：
+R5 完整执行结果：
 
 | 项目 | 结果 |
 |---|---:|
@@ -74,6 +98,6 @@ restore:   恢复原有 global 运行态
 
 ## 6. 边界
 
-- R5 不修改 ROM、vendor 原始表、LMKD/minfree、ZRAM 大小、GPU 频率、DDR 限制或 UFS 限制。
-- R5 是可观测的全局策略桥，不宣称一次 A/B 就证明所有应用的 FPS 一定提高。
-- 若某个测试包处于 disabled 状态，该阶段只作为启动链路记录，不作为有效前台帧率结论。
+- R6 不修改 ROM、vendor 原始表、LMKD/minfree、ZRAM 大小、GPU 频率、DDR 限制或 UFS 限制。
+- R6 是可观测的全局策略桥，不宣称一次 A/B 就证明所有应用的 FPS 一定提高。
+- 若某个测试包处于 disabled 状态，R6 会自动选择可启动备用包并在 metadata 记录；焦点校验失败的阶段退出 3，不计入有效前台结论。

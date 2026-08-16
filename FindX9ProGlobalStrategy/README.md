@@ -1,4 +1,4 @@
-# Find X9 Pro Global Strategy 1.0 — PLG110 / Dimensity
+# Find X9 Pro Global Strategy R6 — PLG110 / Dimensity
 
 ## Purpose
 
@@ -20,9 +20,18 @@ files into an MTK device.
   MBrain, ORMS, URCC and thermal service state. Existing FPSGO raw/display
   nodes receive a short scene hint and are restored on transition.
 - `resource_guard.sh` and `metrics.sh`: sample PSI, MemAvailable, SwapFree,
-  ZRAM usage, reclaim counters, camera PSS, GPU load/frequency, DDR load and
-  UFS I/O ticks. Reclaim protection enters only after consecutive threshold
-  hits and returns after recovery samples.
+  ZRAM usage, reclaim counters, camera PSS, GPU load/frequency, the live MTK
+  thermal GPU/DDR nodes, DVFSRC OPP state, UFS monitor counters and the real
+  `sdc` block I/O ticks. Reclaim protection enters only after consecutive
+  threshold hits and returns after recovery samples.
+- `run_test.sh`: validates every launched stage by checking the resolved
+  activity and focused package. Disabled or unresolved configured packages are
+  replaced by an enabled launchable package, so after-camera and app-switch
+  A/B results are not silently recorded against the camera.
+- `app_sweep.sh`: enumerates every launchable package, records pre-launch,
+  active, post-switch and post-force-stop PSS/PSI/SwapFree/ZRAM/reclaim data,
+  and ranks the apps that approach the memory-pressure thresholds. It is an
+  analyzer pass and does not alter scheduler or thermal controls.
 - `rollback.sh`: stops the controller and restores every saved node.
 
 ## Control boundary
@@ -47,5 +56,14 @@ used to select the scene and guard CPU boosts.
 
    `sh /data/adb/modules/FindX9ProOptimizer/scripts/rollback.sh`
 
+5. Sweep all launchable apps and locate the memory-retention boundary:
+
+   `sh /data/adb/modules/FindX9ProOptimizer/scripts/app_sweep.sh --run`
+
+   For a short smoke test use `APP_SWEEP_MAX_APPS=8`; the full run writes a
+   TSV summary and ranked report under `/data/adb/FindX9ProOptimizer/app_sweep/`.
+
 The first A/B run should compare stock/smooth against `global_strategy` with
-frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records.
+frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records. A run
+with a failed focus validation exits with status 3 and lists the invalid stage
+in `metadata.txt`.
