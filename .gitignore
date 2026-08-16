@@ -1,0 +1,9 @@
+# Firmware archives and extracted system images
+*.img
+*.bin
+*.payload
+
+# Runtime logs and local device dumps
+logs/
+*.log
+artifacts/

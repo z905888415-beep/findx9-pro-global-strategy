@@ -1,0 +1,1413 @@
+--- FindX9ProPerformanceKitGlobal/action.sh+++ FindX9ProGlobalStrategy/action.sh@@ -11,6 +11,9 @@     --restore)
+         exec sh "$MODDIR/scripts/optimizer.sh" --restore
+         ;;
++    --ab)
++        exec sh "$MODDIR/scripts/ab_runner.sh" "${2:---both}"
++        ;;
+ esac
+ 
+ if [ -f "$DATA_DIR/run.pid" ] && kill -0 "$(cat "$DATA_DIR/run.pid" 2>/dev/null)" 2>/dev/null; then
+
+--- FindX9ProPerformanceKitGlobal/config/apps.conf+++ FindX9ProGlobalStrategy/config/apps.conf@@ -0,0 +1,5 @@+# Comma-separated package lists used only for scene classification.
++LAUNCHER_PACKAGES=com.android.launcher,com.oplus.launcher,com.android.systemui
++CAMERA_PACKAGES=com.oplus.camera
++VIDEO_PACKAGES=com.ss.android.ugc.aweme,com.tencent.mm,com.google.android.youtube,com.oplus.video
++GAME_PACKAGES=
+
+--- FindX9ProPerformanceKitGlobal/config/global_strategy.conf+++ FindX9ProGlobalStrategy/config/global_strategy.conf@@ -0,0 +1,61 @@+PROFILE_NAME=global_strategy
++OPTIMIZER_ENABLED=1
++ENGINE_ENABLED=1
++
++# Scene timing
++POLL_SEC=1
++SCENE_HOLD_SEC=4
++TOUCH_HOLD_SEC=1
++POST_CAMERA_SEC=20
++MEM_SAMPLE_SEC=2
++ENABLE_INPUT_PROBE=1
++
++# Base memory policy. The guard may temporarily use RECLAIM_SWAPPINESS.
++BASE_SWAPPINESS=60
++RECLAIM_SWAPPINESS=40
++MEM_AVAILABLE_LOW_KB=1048576
++SWAP_FREE_LOW_KB=524288
++PSI_MEM_SOME_HIGH=5.0
++PSI_MEM_FULL_HIGH=0.5
++ZRAM_USED_PCT_HIGH=75
++RECLAIM_DELTA_HIGH=64
++PSS_CAMERA_HIGH_KB=1048576
++
++# Scene uclamp floors. These are percentages in this kernel's cpuctl nodes.
++SCENE_DESKTOP_TOP=5.00
++SCENE_APP_TOP=6.00
++SCENE_TOUCH_TOP=8.00
++SCENE_SCROLL_TOP=8.00
++SCENE_LAUNCH_TOP=9.00
++SCENE_SWITCH_TOP=8.00
++SCENE_CAMERA_TOP=8.00
++SCENE_VIDEO_TOP=8.00
++SCENE_GAME_TOP=10.00
++SCENE_RETURN_TOP=8.00
++SCENE_FOREGROUND_IDLE=0.00
++SCENE_FOREGROUND_TOUCH=2.00
++SCENE_LATENCY=0
++
++# Existing groups observed on PLG110.
++CAMERA_UCLAMP_MIN=5.00
++CAMERA_DAEMON_UCLAMP_MIN=2.00
++
++# Actual policy0/4/7 nodes are discovered at runtime. Rate changes are
++# transient and restored after each scene; no frequency min/max is written.
++RATE_BRIDGE_ENABLED=1
++POLICY_UP_TOUCH_US=10
++POLICY_DOWN_TOUCH_US=10
++POLICY_UP_LAUNCH_US=10
++POLICY_DOWN_LAUNCH_US=10
++
++# FPSGO bridge only touches existing raw/display enable nodes and restores them.
++# Vendor rescue, game, thermal and frequency tables remain owned by MTK services.
++FPSGO_BRIDGE_ENABLED=1
++FPSGO_RAW_ENABLE=1
++FPSGO_DISPLAY_ENABLE=1
++
++# Read-only stack/resource gates.
++STACK_PROBE_SEC=5
++GPU_BUSY_HIGH=80
++IO_PSI_HIGH=5.0
++CPU_PSI_HIGH=8.0
+
+--- FindX9ProPerformanceKitGlobal/customize.sh+++ FindX9ProGlobalStrategy/customize.sh@@ -2,7 +2,7 @@ 
+ ui_print "*******************************"
+ ui_print " Find X9 Pro Performance Kit"
+-ui_print " Analyzer + opt-in Global Bridge 0.3.0"
++ui_print " Global Strategy 1.0 - MTK Adaptive Bridge"
+ ui_print " No optimizer is enabled until applied"
+ ui_print "*******************************"
+ 
+
+--- FindX9ProPerformanceKitGlobal/module.prop+++ FindX9ProGlobalStrategy/module.prop@@ -1,6 +1,6 @@ id=FindX9ProOptimizer
+-name=Find X9 Pro Performance Kit - Analyzer + Global Bridge
+-version=0.3.0-global-bridge
+-versionCode=300
++name=Find X9 Pro Global Strategy - MTK Adaptive Bridge
++version=1.0.0-global-strategy
++versionCode=1000
+ author=Codex
+-description=Data-derived global bridge; top-app uclamp only, no thermal override, frequency lock, LMKD threshold, or cpuset writes
++description=Adaptive MTK scene, node-map, FPSGO and memory guard with GPU DDR UFS probes and rollback
+
+--- FindX9ProPerformanceKitGlobal/post-fs-data.sh+++ FindX9ProGlobalStrategy/post-fs-data.sh@@ -5,6 +5,6 @@ # thermal controls, LMKD settings, cpusets, uclamp, or refresh-rate controls.
+ 
+ DATA_DIR=/data/adb/FindX9ProOptimizer
+-mkdir -p "$DATA_DIR/runs" "$DATA_DIR/logs" 2>/dev/null
+-chmod 0700 "$DATA_DIR" "$DATA_DIR/runs" "$DATA_DIR/logs" 2>/dev/null
++mkdir -p "$DATA_DIR/runs" "$DATA_DIR/logs" "$DATA_DIR/state" "$DATA_DIR/stack" "$DATA_DIR/ab" 2>/dev/null
++chmod 0700 "$DATA_DIR" "$DATA_DIR/runs" "$DATA_DIR/logs" "$DATA_DIR/state" "$DATA_DIR/stack" "$DATA_DIR/ab" 2>/dev/null
+ exit 0
+
+--- FindX9ProPerformanceKitGlobal/README.md+++ FindX9ProGlobalStrategy/README.md@@ -1,36 +1,51 @@-# Find X9 Pro Performance Kit — Global Bridge 0.3.0
++# Find X9 Pro Global Strategy 1.0 — PLG110 / Dimensity
+ 
+-## Basis
++## Purpose
+ 
+-This profile is derived from the PLG110 live A/B and the PMA110/PLG110 policy
+-comparison. The stable control point was `top-app cpu.uclamp.min=8.00`.
+-Foreground uclamp is left at `0.00` because ORMS reset a temporary foreground
+-write during the live gesture test. `latency_sensitive` remains `0`.
++This module is the full adaptive bridge built from the PLG110 live traces and
++the PMA110/PLG110 policy comparison. It keeps the vendor MTK power stack in
++place and coordinates around its real runtime nodes instead of copying QTI
++files into an MTK device.
+ 
+-The profile keeps `vm.swappiness=60`, changes no thermal zone, governor,
+-frequency min/max, cpuset, LMKD/minfree, ZRAM size, GPU policy, or package
+-state. The 20-second post-camera recovery only uses the existing reversible
+-swappiness and uclamp nodes.
++## Runtime layers
+ 
+-## Install and use
++- `node_map.sh`: discovers the actual cpufreq topology and maps declared
++  policy0/1/2/3/4/5/6/7 references onto the runtime policy0/4/7 groups. Missing
++  `sugov_ext` paths are recorded as no-op. Rate changes are transient and
++  restored after the scene.
++- `global_controller.sh`: classifies desktop, touch/scroll, launch, switch,
++  camera, video, game and return scenes from focus and input events. Games are
++  matched from `GAME_PACKAGES` or Android's `android.intent.category.GAME`.
++- `fpsgo_bridge.sh` and `stack_probe.sh`: observe and coordinate FPSGO,
++  MBrain, ORMS, URCC and thermal service state. Existing FPSGO raw/display
++  nodes receive a short scene hint and are restored on transition.
++- `resource_guard.sh` and `metrics.sh`: sample PSI, MemAvailable, SwapFree,
++  ZRAM usage, reclaim counters, camera PSS, GPU load/frequency, DDR load and
++  UFS I/O ticks. Reclaim protection enters only after consecutive threshold
++  hits and returns after recovery samples.
++- `rollback.sh`: stops the controller and restores every saved node.
+ 
+-1. Install the ZIP as a KernelSU/Magisk module and reboot.
+-2. The module is analyzer-only until a profile is explicitly applied.
+-3. Apply the measured candidate from a root shell:
++## Control boundary
+ 
+-   `sh /data/adb/modules/FindX9ProOptimizer/scripts/optimizer.sh --apply global`
++The module writes only discovered, writable uclamp/swappiness/FPSGO scene nodes
++and transient `sugov_ext` rate nodes. Thermal zones and thermal services remain
++active. CPU frequency min/max, governor, cpuset, LMKD/minfree, ZRAM size, GPU
++frequency and DDR/UFS limits remain vendor-owned; their runtime signals are
++used to select the scene and guard CPU boosts.
+ 
+-4. Run the same desktop → camera → photo → app-switch → scrolling sequence.
+-5. Restore the saved baseline immediately after the A/B:
++## Install and test
++
++1. Install the ZIP in KernelSU/Magisk and reboot.
++2. Apply the candidate from root:
++
++   `sh /data/adb/modules/FindX9ProOptimizer/scripts/optimizer.sh --apply global_strategy`
++
++3. Run the same desktop → camera → photo → app-switch → video/social → game
++   sequence. The analyzer writes state under
++   `/data/adb/FindX9ProOptimizer/`.
++4. Restore the saved baseline:
+ 
+    `sh /data/adb/modules/FindX9ProOptimizer/scripts/rollback.sh`
+ 
+-The saved baseline is stored at
+-`/data/adb/FindX9ProOptimizer/state/original.tsv`. Hardware thermal protection
+-remains enabled.
+-
+-## Scope
+-
+-This is a measured candidate, not a frequency lock. Long-run temperature,
+-power, PSI, swap, GPU busy, and frame-time samples should be compared before
+-making it the default profile.
++The first A/B run should compare stock/smooth against `global_strategy` with
++frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records.
+
+--- FindX9ProPerformanceKitGlobal/scripts/ab_runner.sh+++ FindX9ProGlobalStrategy/scripts/ab_runner.sh@@ -0,0 +1,86 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++PROFILE=${PROFILE:-global_strategy}
++AB_ROOT="$DATA_DIR/ab"
++RUN_ID=${RUN_ID:-$(date '+%Y%m%d_%H%M%S')}
++RUN_DIR="$AB_ROOT/$RUN_ID"
++mkdir -p "$RUN_DIR" "$DATA_DIR/logs" 2>/dev/null
++
++log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" | tee -a "$RUN_DIR/ab.log"; }
++
++snapshot_nodes() {
++    out="$1"
++    {
++        echo "timestamp=$(date '+%Y-%m-%dT%H:%M:%S%z')"
++        for p in \
++            /proc/sys/vm/swappiness \
++            /dev/cpuctl/top-app/cpu.uclamp.min \
++            /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive \
++            /dev/cpuctl/foreground/cpu.uclamp.min \
++            /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive \
++            /dev/cpuctl/camera/cpu.uclamp.min \
++            /dev/cpuctl/camera-daemon/cpu.uclamp.min; do
++            if [ -e "$p" ]; then echo "$p=$(cat "$p" 2>/dev/null)"; else echo "$p=MISSING"; fi
++        done
++        getprop | grep -E 'init\.svc\.(fpsgo|mtk-mbrain|thermal_core|thermald|vendor\.oplus\.orms|vendor\.urcc)' 2>/dev/null
++        sh "$SCRIPT_DIR/node_map.sh" --discover 2>&1
++        sh "$SCRIPT_DIR/metrics.sh" --line 2>&1
++    } > "$out" 2>&1
++}
++
++run_sequence() {
++    label="$1"
++    dir="$RUN_DIR/$label"
++    mkdir -p "$dir" 2>/dev/null
++    log "SEQUENCE start label=$label profile=$PROFILE"
++    RUN_ID="${RUN_ID}_${label}" RUN_DIR="$dir" PROFILE="$PROFILE" sh "$SCRIPT_DIR/run_test.sh" --guided > "$dir/runner.out" 2>&1
++    rc=$?
++    echo "exit_status=$rc" >> "$dir/runner.out"
++    snapshot_nodes "$dir/final_nodes.txt"
++    sh "$SCRIPT_DIR/global_report.sh" "$dir" > "$dir/global_report.out" 2>&1
++    log "SEQUENCE end label=$label rc=$rc dir=$dir"
++    return "$rc"
++}
++
++baseline() {
++    snapshot_nodes "$RUN_DIR/baseline_before.txt"
++    run_sequence baseline
++}
++
++candidate() {
++    sh "$SCRIPT_DIR/optimizer.sh" --apply "$PROFILE" >> "$RUN_DIR/candidate_apply.log" 2>&1
++    apply_rc=$?
++    echo "apply_exit_status=$apply_rc" >> "$RUN_DIR/candidate_apply.log"
++    if [ "$apply_rc" -ne 0 ]; then
++        sh "$SCRIPT_DIR/rollback.sh" >> "$RUN_DIR/candidate_rollback.log" 2>&1
++        echo "rollback_after_apply_failure=1" >> "$RUN_DIR/candidate_rollback.log"
++        snapshot_nodes "$RUN_DIR/after_apply_failure_rollback.txt"
++        return "$apply_rc"
++    fi
++    run_sequence candidate
++    run_rc=$?
++    sh "$SCRIPT_DIR/rollback.sh" >> "$RUN_DIR/candidate_rollback.log" 2>&1
++    restore_rc=$?
++    echo "rollback_exit_status=$restore_rc" >> "$RUN_DIR/candidate_rollback.log"
++    snapshot_nodes "$RUN_DIR/after_rollback.txt"
++    [ "$run_rc" -eq 0 ] || return "$run_rc"
++    return "$restore_rc"
++}
++
++case "$1" in
++    --baseline) baseline ;;
++    --candidate) candidate ;;
++    --both)
++        baseline_rc=0
++        candidate_rc=0
++        baseline || baseline_rc=$?
++        candidate || candidate_rc=$?
++        echo "baseline_exit_status=$baseline_rc" | tee -a "$RUN_DIR/ab.log"
++        echo "candidate_exit_status=$candidate_rc" | tee -a "$RUN_DIR/ab.log"
++        [ "$baseline_rc" -eq 0 ] && [ "$candidate_rc" -eq 0 ]
++        ;;
++    *) echo "usage: $0 --baseline | --candidate | --both" >&2; exit 2 ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/common.sh+++ FindX9ProGlobalStrategy/scripts/common.sh@@ -14,6 +14,11 @@ APP_A_PACKAGE=${APP_A_PACKAGE:-com.ss.android.ugc.aweme}
+ APP_B_PACKAGE=${APP_B_PACKAGE:-com.tencent.mm}
+ SAMPLE_INTERVAL_SEC=${SAMPLE_INTERVAL_SEC:-2}
++DESKTOP_SEC=${DESKTOP_SEC:-30}
++CAMERA_SEC=${CAMERA_SEC:-30}
++AFTER_CAMERA_SEC=${AFTER_CAMERA_SEC:-10}
++APP_A_SEC=${APP_A_SEC:-20}
++APP_B_SEC=${APP_B_SEC:-20}
+ 
+ RUN_ID=${RUN_ID:-$(date '+%Y%m%d_%H%M%S')}
+ RUN_DIR=${RUN_DIR:-$DATA_DIR/runs/$RUN_ID}
+
+--- FindX9ProPerformanceKitGlobal/scripts/fpsgo_bridge.sh+++ FindX9ProGlobalStrategy/scripts/fpsgo_bridge.sh@@ -0,0 +1,79 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++PROFILE_FILE=${PROFILE_FILE:-$MODDIR/config/global_strategy.conf}
++[ -f "$PROFILE_FILE" ] && . "$PROFILE_FILE"
++STATE_DIR="$DATA_DIR/state"
++STATE_FILE="$STATE_DIR/fpsgo_original.tsv"
++LOG_FILE="$DATA_DIR/logs/fpsgo_bridge.log"
++mkdir -p "$STATE_DIR" "$DATA_DIR/logs" 2>/dev/null
++
++log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE"; }
++
++save_original() {
++    path="$1"
++    [ -e "$path" ] || return 0
++    [ -r "$path" ] || return 0
++    [ -w "$path" ] || return 0
++    grep -Fq "$path	" "$STATE_FILE" 2>/dev/null && return 0
++    printf '%s\t%s\n' "$path" "$(cat "$path" 2>/dev/null)" >> "$STATE_FILE"
++}
++
++write_node() {
++    path="$1"
++    value="$2"
++    [ -e "$path" ] || { log "SKIP absent path=$path"; return 0; }
++    [ -w "$path" ] || { log "SKIP readonly path=$path"; return 0; }
++    save_original "$path"
++    printf '%s' "$value" > "$path" 2>/dev/null
++    rc=$?
++    log "WRITE path=$path value=$value rc=$rc"
++    return "$rc"
++}
++
++probe() {
++    echo "FPSGO_BRIDGE_ENABLED=${FPSGO_BRIDGE_ENABLED:-0}"
++    echo "FPSGO_SERVICE=$(getprop init.svc.fpsgo 2>/dev/null)"
++    echo "MBRAIN_SERVICE=$(getprop init.svc.mtk-mbrain 2>/dev/null)"
++    echo "ORMS_SERVICE=$(getprop init.svc.vendor.oplus.orms 2>/dev/null)"
++    echo "URCC_SERVICE=$(getprop init.svc.vendor.urcc 2>/dev/null)"
++    for p in /sys/module/mtk_fpsgo_v8/parameters/exp_fps_raw_enable /sys/module/mtk_fpsgo_v8/parameters/exp_fps_disp_enable /sys/kernel/fpsgo/common/fpsgo_enable; do
++        if [ -e "$p" ]; then echo "$p=$(cat "$p" 2>/dev/null)"; else echo "$p=MISSING"; fi
++    done
++}
++
++apply_scene() {
++    scene="$1"
++    [ "${FPSGO_BRIDGE_ENABLED:-0}" = "1" ] || { log "DISABLED scene=$scene"; return 0; }
++    case "$scene" in
++        touch_scroll|scroll|launch|switch|camera|video|game)
++            write_node /sys/module/mtk_fpsgo_v8/parameters/exp_fps_raw_enable "${FPSGO_RAW_ENABLE:-1}"
++            write_node /sys/module/mtk_fpsgo_v8/parameters/exp_fps_disp_enable "${FPSGO_DISPLAY_ENABLE:-1}"
++            ;;
++        *)
++            log "OBSERVE_ONLY scene=$scene"
++            ;;
++    esac
++    log "STACK_HINT scene=$scene fpsgo=$(getprop init.svc.fpsgo 2>/dev/null) mbrain=$(getprop init.svc.mtk-mbrain 2>/dev/null) orms=$(getprop init.svc.vendor.oplus.orms 2>/dev/null) urcc=$(getprop init.svc.vendor.urcc 2>/dev/null)"
++}
++
++restore() {
++    [ -f "$STATE_FILE" ] || return 0
++    while IFS="	" read -r path value; do
++        [ -n "$path" ] || continue
++        [ -e "$path" ] || continue
++        [ -w "$path" ] || continue
++        printf '%s' "$value" > "$path" 2>/dev/null
++        log "RESTORE path=$path value=$value rc=$?"
++    done < "$STATE_FILE"
++    : > "$STATE_FILE"
++}
++
++case "$1" in
++    --probe) probe ;;
++    --apply) apply_scene "${2:-switch}" ;;
++    --restore) restore ;;
++    *) echo "usage: $0 --probe | --apply SCENE | --restore" >&2; exit 2 ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/global_controller.sh+++ FindX9ProGlobalStrategy/scripts/global_controller.sh@@ -0,0 +1,237 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++PROFILE_FILE=${PROFILE_FILE:-$MODDIR/config/global_strategy.conf}
++APPS_FILE=${APPS_FILE:-$MODDIR/config/apps.conf}
++[ -f "$PROFILE_FILE" ] && . "$PROFILE_FILE"
++[ -f "$APPS_FILE" ] && . "$APPS_FILE"
++
++STATE_DIR="$DATA_DIR/state"
++LOG_FILE="$DATA_DIR/logs/global_controller.log"
++ENGINE_PID_FILE="$STATE_DIR/global_controller.pid"
++INPUT_PID_FILE="$STATE_DIR/input_probe.pid"
++TOUCH_FILE="$STATE_DIR/touch.last"
++mkdir -p "$STATE_DIR" "$DATA_DIR/logs" "$DATA_DIR/stack" 2>/dev/null
++
++log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE"; }
++valid_num() { printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'; }
++
++write_value() {
++    path="$1"
++    value="$2"
++    [ -e "$path" ] || { log "SKIP absent path=$path"; return 0; }
++    [ -w "$path" ] || { log "SKIP readonly path=$path"; return 0; }
++    printf '%s' "$value" > "$path" 2>/dev/null
++    rc=$?
++    log "SCENE_WRITE path=$path value=$value rc=$rc"
++    return "$rc"
++}
++
++focus() {
++    dumpsys activity activities 2>/dev/null | grep -m 1 'mFocusedApp=' | sed -n 's/.* u0 \([^ ]*\).*/\1/p'
++}
++
++package_of() { printf '%s' "$1" | cut -d/ -f1; }
++
++csv_has() {
++    list="$1"
++    want="$2"
++    old_ifs="$IFS"
++    IFS=','
++    for item in $list; do
++        [ "$item" = "$want" ] && { IFS="$old_ifs"; return 0; }
++    done
++    IFS="$old_ifs"
++    return 1
++}
++
++is_game_package() {
++    pkg="$1"
++    [ -n "$pkg" ] || return 1
++    if [ "${GAME_CACHE_PKG:-}" = "$pkg" ]; then
++        [ "${GAME_CACHE_RESULT:-0}" = "1" ]
++        return
++    fi
++    GAME_CACHE_PKG="$pkg"
++    if csv_has "${GAME_PACKAGES:-}" "$pkg" || dumpsys package "$pkg" 2>/dev/null | grep -q 'android.intent.category.GAME'; then
++        GAME_CACHE_RESULT=1
++        return 0
++    fi
++    GAME_CACHE_RESULT=0
++    return 1
++}
++
++classify_package() {
++    pkg="$1"
++    if csv_has "${LAUNCHER_PACKAGES:-}" "$pkg"; then echo desktop
++    elif csv_has "${CAMERA_PACKAGES:-}" "$pkg"; then echo camera
++    elif csv_has "${VIDEO_PACKAGES:-}" "$pkg"; then echo video
++    elif is_game_package "$pkg"; then echo game
++    elif [ -n "$pkg" ]; then echo app
++    else echo desktop
++    fi
++}
++
++touch_recent() {
++    [ -f "$TOUCH_FILE" ] || return 1
++    last=$(cat "$TOUCH_FILE" 2>/dev/null)
++    now=$(date +%s)
++    valid_num "$last" || return 1
++    [ $((now - last)) -le "${TOUCH_HOLD_SEC:-1}" ]
++}
++
++target_for_scene() {
++    case "$1" in
++        desktop) echo "${SCENE_DESKTOP_TOP:-5.00}" ;;
++        app) echo "${SCENE_APP_TOP:-6.00}" ;;
++        touch_scroll) echo "${SCENE_TOUCH_TOP:-8.00}" ;;
++        scroll) echo "${SCENE_SCROLL_TOP:-8.00}" ;;
++        launch) echo "${SCENE_LAUNCH_TOP:-9.00}" ;;
++        switch) echo "${SCENE_SWITCH_TOP:-8.00}" ;;
++        camera) echo "${SCENE_CAMERA_TOP:-8.00}" ;;
++        video) echo "${SCENE_VIDEO_TOP:-8.00}" ;;
++        game) echo "${SCENE_GAME_TOP:-10.00}" ;;
++        return|post_camera) echo "${SCENE_RETURN_TOP:-8.00}" ;;
++        *) echo "${SCENE_APP_TOP:-6.00}" ;;
++    esac
++}
++
++apply_scene() {
++    scene="$1"
++    resource_state="$2"
++    top=$(target_for_scene "$scene")
++    fg="${SCENE_FOREGROUND_IDLE:-0.00}"
++    [ "$scene" = touch_scroll ] && fg="${SCENE_FOREGROUND_TOUCH:-2.00}"
++    swappiness="${BASE_SWAPPINESS:-60}"
++    [ "$MEM_STATE" = RECLAIM_STORM ] && swappiness="${RECLAIM_SWAPPINESS:-40}"
++
++    write_value /proc/sys/vm/swappiness "$swappiness"
++    write_value /dev/cpuctl/top-app/cpu.uclamp.min "$top"
++    write_value /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive "${SCENE_LATENCY:-0}"
++    write_value /dev/cpuctl/foreground/cpu.uclamp.min "$fg"
++    write_value /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive "${SCENE_LATENCY:-0}"
++    write_value /dev/cpuctl/camera/cpu.uclamp.min "${CAMERA_UCLAMP_MIN:-5.00}"
++    write_value /dev/cpuctl/camera-daemon/cpu.uclamp.min "${CAMERA_DAEMON_UCLAMP_MIN:-2.00}"
++
++    sh "$SCRIPT_DIR/fpsgo_bridge.sh" --restore >> "$LOG_FILE" 2>&1
++    sh "$SCRIPT_DIR/fpsgo_bridge.sh" --apply "$scene" >> "$LOG_FILE" 2>&1
++    case "$scene:$resource_state" in
++        touch_scroll:*|launch:*|switch:*)
++            case "$resource_state" in GPU_BOUND|IO_BOUND) sh "$SCRIPT_DIR/node_map.sh" --restore >> "$LOG_FILE" 2>&1 ;; *) sh "$SCRIPT_DIR/node_map.sh" --boost "$scene" >> "$LOG_FILE" 2>&1 ;; esac
++            ;;
++        *) sh "$SCRIPT_DIR/node_map.sh" --restore >> "$LOG_FILE" 2>&1 ;;
++    esac
++    log "SCENE scene=$scene top=$top foreground=$fg swappiness=$swappiness resource=$resource_state memory=$MEM_STATE"
++}
++
++start_input_probe() {
++    [ "${ENABLE_INPUT_PROBE:-0}" = "1" ] || return 0
++    command -v getevent >/dev/null 2>&1 || { log 'INPUT_PROBE getevent_missing'; return 0; }
++    nohup setsid sh "$SCRIPT_DIR/input_probe.sh" --daemon \
++        >> "$DATA_DIR/logs/input_probe.log" 2>&1 &
++    INPUT_PID=$!
++    echo "$INPUT_PID" > "$INPUT_PID_FILE"
++    log "INPUT_PROBE start pid=$INPUT_PID"
++}
++
++stop_input_probe() {
++    [ -f "$INPUT_PID_FILE" ] || return 0
++    pid=$(cat "$INPUT_PID_FILE" 2>/dev/null)
++    case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || true ;; esac
++    rm -f "$INPUT_PID_FILE"
++}
++
++cleanup() {
++    stop_input_probe
++    sh "$SCRIPT_DIR/fpsgo_bridge.sh" --restore >> "$LOG_FILE" 2>&1
++    sh "$SCRIPT_DIR/node_map.sh" --restore >> "$LOG_FILE" 2>&1
++    rm -f "$ENGINE_PID_FILE"
++    log 'ENGINE stop'
++    exit 0
++}
++
++daemon_loop() {
++    trap cleanup INT TERM HUP
++    echo "$$" > "$ENGINE_PID_FILE"
++    start_input_probe
++    previous_focus=''
++    active_scene=''
++    scene_until=0
++    post_camera_until=0
++    last_memory_check=0
++    last_stack_check=0
++    MEM_STATE=NORMAL
++    log "ENGINE start profile=${PROFILE_NAME:-global_strategy}"
++    sh "$SCRIPT_DIR/node_map.sh" --discover >> "$LOG_FILE" 2>&1
++
++    while [ -f "$DATA_DIR/active_profile" ]; do
++        now=$(date +%s)
++        current_focus=$(focus)
++        current_pkg=$(package_of "$current_focus")
++        focus_scene=$(classify_package "$current_pkg")
++        resource_state=$(sh "$SCRIPT_DIR/resource_guard.sh" --classify 2>/dev/null | sed -n 's/^RESOURCE_STATE=\([^ ]*\).*/\1/p')
++        [ -n "$resource_state" ] || resource_state=BALANCED
++
++        if [ "$now" -ge "$last_memory_check" ]; then
++            memory_line=$(sh "$SCRIPT_DIR/resource_guard.sh" --step 2>/dev/null)
++            new_memory=$(printf '%s' "$memory_line" | sed -n 's/^MEM_STATE=\([^ ]*\).*/\1/p')
++            [ -n "$new_memory" ] && MEM_STATE="$new_memory"
++            last_memory_check=$((now + ${MEM_SAMPLE_SEC:-2}))
++        fi
++
++        if [ "$current_focus" != "$previous_focus" ]; then
++            if [ -n "$previous_focus" ] && [ "$previous_focus" != "$current_focus" ] \
++                && [ "$(classify_package "$(package_of "$previous_focus")")" = camera ]; then
++                post_camera_until=$((now + ${POST_CAMERA_SEC:-20}))
++                log "POST_CAMERA start from=$previous_focus to=$current_focus until=$post_camera_until"
++            fi
++            if [ -n "$previous_focus" ] && [ -n "$current_focus" ]; then
++                active_scene=switch
++            else
++                active_scene=launch
++            fi
++            scene_until=$((now + ${SCENE_HOLD_SEC:-4}))
++            apply_scene "$active_scene" "$resource_state"
++            previous_focus="$current_focus"
++        elif touch_recent; then
++            if [ "$active_scene" != touch_scroll ]; then
++                active_scene=touch_scroll
++                apply_scene touch_scroll "$resource_state"
++            fi
++        elif [ "$now" -lt "$post_camera_until" ]; then
++            if [ "$active_scene" != post_camera ]; then
++                active_scene=post_camera
++                apply_scene post_camera "$resource_state"
++            fi
++        elif [ "$now" -lt "$scene_until" ]; then
++            :
++        else
++            target_scene="$focus_scene"
++            [ "$target_scene" = desktop ] && [ -n "$current_pkg" ] && target_scene=return
++            if [ "$active_scene" != "$target_scene" ] || [ "$MEM_STATE" != "${OLD_MEM_STATE:-}" ]; then
++                active_scene="$target_scene"
++                apply_scene "$active_scene" "$resource_state"
++            fi
++        fi
++        OLD_MEM_STATE="$MEM_STATE"
++
++        if [ "$now" -ge "$last_stack_check" ]; then
++            sh "$SCRIPT_DIR/stack_probe.sh" --probe "$DATA_DIR/stack/stack_$(date +%Y%m%d_%H%M%S).txt" >/dev/null 2>&1
++            last_stack_check=$((now + ${STACK_PROBE_SEC:-5}))
++        fi
++        sleep "${POLL_SEC:-1}"
++    done
++    cleanup
++}
++
++case "$1" in
++    --daemon) daemon_loop "${2:-global_strategy}" ;;
++    --once)
++        MEM_STATE=NORMAL
++        resource_state=$(sh "$SCRIPT_DIR/resource_guard.sh" --classify 2>/dev/null | sed -n 's/^RESOURCE_STATE=\([^ ]*\).*/\1/p')
++        apply_scene "${2:-switch}" "${resource_state:-BALANCED}"
++        ;;
++    *) echo "usage: $0 --daemon PROFILE | --once SCENE" >&2; exit 2 ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/global_report.sh+++ FindX9ProGlobalStrategy/scripts/global_report.sh@@ -0,0 +1,30 @@+#!/system/bin/sh
++
++RUN_DIR="$1"
++[ -d "$RUN_DIR" ] || { echo "usage: $0 RUN_DIR" >&2; exit 2; }
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++OUT="$RUN_DIR/global_report.txt"
++{
++    echo "Find X9 Pro Global Strategy report"
++    echo "run_dir=$RUN_DIR"
++    echo "generated=$(date '+%Y-%m-%dT%H:%M:%S%z')"
++    echo
++    echo "=== stage timeline ==="
++    cat "$RUN_DIR/stages.log" 2>/dev/null
++    echo
++    echo "=== controller events ==="
++    grep -E 'SCENE|POST_CAMERA|MEM_STATE|ENGINE' "$DATA_DIR/logs/global_controller.log" 2>/dev/null | tail -n 160
++    echo
++    echo "=== memory/resource samples ==="
++    cat "$RUN_DIR/resource.log" 2>/dev/null | tail -n 160
++    echo
++    echo "=== thermal samples ==="
++    cat "$RUN_DIR/thermal.log" 2>/dev/null | tail -n 120
++    echo
++    echo "=== frame samples ==="
++    cat "$RUN_DIR/frame.log" 2>/dev/null | tail -n 120
++    echo
++    echo "=== final nodes ==="
++    find "$RUN_DIR" -name final_nodes.txt -o -name after_rollback.txt | while read -r f; do echo "--- $f"; cat "$f"; done
++} > "$OUT" 2>&1
++cat "$OUT"
+
+--- FindX9ProPerformanceKitGlobal/scripts/input_probe.sh+++ FindX9ProGlobalStrategy/scripts/input_probe.sh@@ -0,0 +1,35 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++STATE_DIR="$DATA_DIR/state"
++LAST_FILE="$STATE_DIR/touch.last"
++LOG_FILE="$DATA_DIR/logs/input_probe.log"
++mkdir -p "$STATE_DIR" "$DATA_DIR/logs" 2>/dev/null
++
++case "$1" in
++    --probe)
++        if command -v getevent >/dev/null 2>&1; then
++            getevent -lp 2>/dev/null | grep -E 'ABS_MT_POSITION|BTN_TOUCH|ABS_X|ABS_Y' | head -n 40
++            exit 0
++        fi
++        echo 'getevent=MISSING'
++        exit 0
++        ;;
++    --daemon)
++        command -v getevent >/dev/null 2>&1 || exit 0
++        trap 'exit 0' INT TERM HUP
++        getevent -ql /dev/input/event* 2>/dev/null | while IFS= read -r line; do
++            case "$line" in
++                *ABS_MT_POSITION*|*ABS_MT_TRACKING_ID*|*BTN_TOUCH*|*ABS_X*|*ABS_Y*)
++                    date +%s > "$LAST_FILE"
++                    printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$line" >> "$LOG_FILE"
++                    ;;
++            esac
++        done
++        ;;
++    *)
++        echo "usage: $0 --probe | --daemon" >&2
++        exit 2
++        ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/metrics.sh+++ FindX9ProGlobalStrategy/scripts/metrics.sh@@ -0,0 +1,119 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++PROFILE_FILE=${PROFILE_FILE:-$MODDIR/config/global_strategy.conf}
++[ -f "$PROFILE_FILE" ] && . "$PROFILE_FILE"
++CAMERA_PACKAGE=${CAMERA_PACKAGE:-com.oplus.camera}
++
++meminfo() { awk -v k="$1" '$1 == k ":" {print $2; exit}' /proc/meminfo 2>/dev/null; }
++vmstat() { awk -v k="$1" '$1 == k {print $2; exit}' /proc/vmstat 2>/dev/null; }
++psi() { awk -v k="$1" '$1 == k {for (i=2;i<=NF;i++) if ($i ~ /^avg10=/) {sub("avg10=", "", $i); print $i; exit}}' "$2" 2>/dev/null; }
++
++focus() {
++    dumpsys activity activities 2>/dev/null | grep -m 1 'mFocusedApp=' | sed -n 's/.* u0 \([^ ]*\).*/\1/p'
++}
++
++pss_for() {
++    pidof "$1" 2>/dev/null | awk '{print $1}' | while read -r pid; do
++        [ -r "/proc/$pid/smaps_rollup" ] || continue
++        awk '/^Pss:/ {print $2; exit}' "/proc/$pid/smaps_rollup"
++        break
++    done
++}
++
++first_value() {
++    for path in "$@"; do
++        case "$path" in *\**)
++            for expanded in $path; do
++                [ -f "$expanded" ] || continue
++                cat "$expanded" 2>/dev/null
++                return 0
++            done
++            ;;
++        *)
++            [ -f "$path" ] || continue
++            cat "$path" 2>/dev/null
++            return 0
++            ;;
++        esac
++    done
++}
++
++gpu_busy() {
++    first_value \
++        /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage \
++        /sys/class/devfreq/*gpu*/load \
++        /sys/class/devfreq/*mali*/load \
++        /sys/kernel/gpu/gpu_busy
++}
++
++gpu_freq() {
++    first_value \
++        /sys/class/kgsl/kgsl-3d0/gpuclk \
++        /sys/class/devfreq/*gpu*/cur_freq \
++        /sys/class/devfreq/*mali*/cur_freq
++}
++
++ddr_busy() {
++    first_value \
++        /sys/class/devfreq/*ddr*/load \
++        /sys/class/devfreq/*dram*/load \
++        /sys/class/devfreq/*emi*/load
++}
++
++ufs_io_ticks() {
++    for path in /sys/block/*/stat; do
++        [ -f "$path" ] || continue
++        name=$(basename "$(dirname "$path")")
++        case "$name" in mmcblk*|sda|sdb|ufs*)
++            awk -v n="$name" '{print n "=" $10}' "$path" 2>/dev/null
++            ;;
++        esac
++    done
++}
++
++zram_stats() {
++    if [ -f /sys/block/zram0/mm_stat ]; then
++        set -- $(cat /sys/block/zram0/mm_stat 2>/dev/null)
++        disk=$(cat /sys/block/zram0/disksize 2>/dev/null)
++        used_pct=$(awk -v used="${3:-0}" -v total="${disk:-0}" 'BEGIN {if (total > 0) printf "%.2f", used * 100 / total; else print 0}')
++        echo "zram_orig_bytes=${1:-0} zram_compr_bytes=${2:-0} zram_used_bytes=${3:-0} zram_disksize_bytes=${disk:-0} zram_used_pct=$used_pct"
++    else
++        echo "zram_orig_bytes=0 zram_compr_bytes=0 zram_used_bytes=0 zram_disksize_bytes=0 zram_used_pct=0"
++    fi
++}
++
++line() {
++    focus_value=$(focus)
++    focus_pkg=$(printf '%s' "$focus_value" | cut -d/ -f1)
++    echo "ts=$(date +%s) focus=$focus_value focus_pss_kb=$(pss_for "$focus_pkg") mem_available_kb=$(meminfo MemAvailable) swap_free_kb=$(meminfo SwapFree) swap_total_kb=$(meminfo SwapTotal) pgscan_kswapd=$(vmstat pgscan_kswapd) pgscan_direct=$(vmstat pgscan_direct) pgsteal_kswapd=$(vmstat pgsteal_kswapd) pgsteal_direct=$(vmstat pgsteal_direct) pswpin=$(vmstat pswpin) pswpout=$(vmstat pswpout) oom_kill=$(vmstat oom_kill) psi_mem_some=$(psi some /proc/pressure/memory) psi_mem_full=$(psi full /proc/pressure/memory) psi_io_some=$(psi some /proc/pressure/io) psi_cpu_some=$(psi some /proc/pressure/cpu) gpu_busy=$(gpu_busy) gpu_freq=$(gpu_freq) ddr_busy=$(ddr_busy) camera_pss_kb=$(pss_for "$CAMERA_PACKAGE") $(zram_stats)"
++    ufs_io_ticks
++}
++
++snapshot() {
++    dir="$1"
++    mkdir -p "$dir" 2>/dev/null
++    {
++        echo "timestamp=$(date '+%Y-%m-%dT%H:%M:%S%z')"
++        echo "=== metrics line ==="
++        line
++        echo "=== meminfo ==="
++        cat /proc/meminfo
++        echo "=== vmstat ==="
++        grep -E '^(pswp|pgscan|pgsteal|pgfault|pgmajfault|allocstall|oom_kill)' /proc/vmstat
++        echo "=== pressure ==="
++        cat /proc/pressure/memory /proc/pressure/cpu /proc/pressure/io 2>/dev/null
++        echo "=== zram ==="
++        cat /sys/block/zram0/mm_stat /sys/block/zram0/io_stat /sys/block/zram0/disksize 2>/dev/null
++        echo "=== ufs stat ==="
++        ufs_io_ticks
++    } > "$dir/resource.txt" 2>&1
++}
++
++case "$1" in
++    --line) line ;;
++    --snapshot) snapshot "${2:-$DATA_DIR/runs/resource_snapshot}" ;;
++    *) echo "usage: $0 --line | --snapshot DIR" >&2; exit 2 ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/node_map.sh+++ FindX9ProGlobalStrategy/scripts/node_map.sh@@ -0,0 +1,146 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++PROFILE_FILE=${PROFILE_FILE:-$MODDIR/config/global_strategy.conf}
++[ -f "$PROFILE_FILE" ] && . "$PROFILE_FILE"
++STATE_DIR="$DATA_DIR/state"
++MAP_DIR="$DATA_DIR/node_map"
++MAP_FILE="$MAP_DIR/policy_map.tsv"
++RATE_STATE="$STATE_DIR/rate_original.tsv"
++LOG_FILE="$DATA_DIR/logs/node_map.log"
++mkdir -p "$MAP_DIR" "$STATE_DIR" "$DATA_DIR/logs" 2>/dev/null
++
++log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE"; }
++
++policy_dir() {
++    n="$1"
++    p="/sys/devices/system/cpu/cpufreq/policy$n"
++    [ -d "$p" ] && { printf '%s\n' "$p"; return; }
++    printf '%s\n' ""
++}
++
++discover_actual() {
++    POLICY_A=$(policy_dir 0)
++    POLICY_B=$(policy_dir 4)
++    POLICY_C=$(policy_dir 7)
++    [ -n "$POLICY_A" ] || for p in /sys/devices/system/cpu/cpufreq/policy*; do
++        [ -d "$p" ] || continue
++        POLICY_A="$p"
++        break
++    done
++    [ -n "$POLICY_B" ] || for p in /sys/devices/system/cpu/cpufreq/policy*; do
++        [ -d "$p" ] || continue
++        [ "$p" = "$POLICY_A" ] && continue
++        POLICY_B="$p"
++        break
++    done
++    [ -n "$POLICY_C" ] || for p in /sys/devices/system/cpu/cpufreq/policy*; do
++        [ -d "$p" ] || continue
++        [ "$p" = "$POLICY_A" ] && continue
++        [ "$p" = "$POLICY_B" ] && continue
++        POLICY_C="$p"
++        break
++    done
++}
++
++resolve_declared() {
++    case "$1" in
++        0|1) printf '%s\n' "${POLICY_A:-}" ;;
++        2|4|5|6) printf '%s\n' "${POLICY_B:-${POLICY_A:-}}" ;;
++        3|7) printf '%s\n' "${POLICY_C:-${POLICY_B:-${POLICY_A:-}}}" ;;
++        *) printf '%s\n' "${POLICY_C:-${POLICY_B:-${POLICY_A:-}}}" ;;
++    esac
++}
++
++discover() {
++    discover_actual
++    : > "$MAP_FILE"
++    printf 'actual_policy_a\t%s\n' "${POLICY_A:-MISSING}" >> "$MAP_FILE"
++    printf 'actual_policy_b\t%s\n' "${POLICY_B:-MISSING}" >> "$MAP_FILE"
++    printf 'actual_policy_c\t%s\n' "${POLICY_C:-MISSING}" >> "$MAP_FILE"
++    for n in 0 1 2 3 4 5 6 7; do
++        p=$(resolve_declared "$n")
++        printf 'declared_policy%s\t%s\n' "$n" "${p:-MISSING}" >> "$MAP_FILE"
++    done
++    for n in 0 1 2 3 4 5 6 7; do
++        p=$(resolve_declared "$n")
++        [ -n "$p" ] || continue
++        for f in up_rate_limit_us down_rate_limit_us; do
++            node="$p/sugov_ext/$f"
++            if [ -e "$node" ]; then
++                printf 'node\t%s\tpresent\t%s\tvalue\t%s\n' "$n" "$node" "$(cat "$node" 2>/dev/null)" >> "$MAP_FILE"
++            else
++                printf 'node\t%s\tmissing\t%s\n' "$n" "$node" >> "$MAP_FILE"
++            fi
++        done
++    done
++    log "DISCOVER actual_a=${POLICY_A:-missing} actual_b=${POLICY_B:-missing} actual_c=${POLICY_C:-missing} map=$MAP_FILE"
++}
++
++save_rate() {
++    path="$1"
++    [ -e "$path" ] || return 0
++    [ -r "$path" ] || return 0
++    [ -w "$path" ] || return 0
++    grep -Fq "$path	" "$RATE_STATE" 2>/dev/null && return 0
++    printf '%s\t%s\n' "$path" "$(cat "$path" 2>/dev/null)" >> "$RATE_STATE"
++}
++
++write_rate() {
++    path="$1"
++    value="$2"
++    [ -e "$path" ] || { log "SKIP absent $path"; return 0; }
++    [ -w "$path" ] || { log "SKIP readonly $path"; return 0; }
++    save_rate "$path"
++    printf '%s' "$value" > "$path" 2>/dev/null
++    rc=$?
++    log "RATE_WRITE path=$path value=$value rc=$rc"
++    return "$rc"
++}
++
++boost() {
++    scene="$1"
++    [ "${RATE_BRIDGE_ENABLED:-0}" = "1" ] || { log "RATE_BRIDGE disabled scene=$scene"; return 0; }
++    discover_actual
++    case "$scene" in
++        touch_scroll|launch|switch) up="${POLICY_UP_LAUNCH_US:-10}"; down="${POLICY_DOWN_LAUNCH_US:-10}" ;;
++        *) up="${POLICY_UP_TOUCH_US:-10}"; down="${POLICY_DOWN_TOUCH_US:-10}" ;;
++    esac
++    for p in "$POLICY_A" "$POLICY_B" "$POLICY_C"; do
++        [ -n "$p" ] || continue
++        write_rate "$p/sugov_ext/up_rate_limit_us" "$up"
++        write_rate "$p/sugov_ext/down_rate_limit_us" "$down"
++    done
++}
++
++restore() {
++    [ -f "$RATE_STATE" ] || return 0
++    while IFS="	" read -r path value; do
++        [ -n "$path" ] || continue
++        [ -e "$path" ] || continue
++        [ -w "$path" ] || continue
++        printf '%s' "$value" > "$path" 2>/dev/null
++        log "RATE_RESTORE path=$path value=$value rc=$?"
++    done < "$RATE_STATE"
++    : > "$RATE_STATE"
++}
++
++case "$1" in
++    --discover|--probe)
++        discover
++        cat "$MAP_FILE"
++        ;;
++    --boost)
++        [ -f "$MAP_FILE" ] || discover
++        boost "${2:-touch_scroll}"
++        ;;
++    --restore)
++        restore
++        ;;
++    *)
++        echo "usage: $0 --discover | --boost SCENE | --restore" >&2
++        exit 2
++        ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/optimizer.sh+++ FindX9ProGlobalStrategy/scripts/optimizer.sh@@ -1,70 +1,48 @@ #!/system/bin/sh
+ 
+-# Opt-in, reversible optimizer derived from the collected device data.
+-# It changes only vm.swappiness and modest cpu.uclamp.min floors. It does not
+-# touch thermal zones, cpufreq, cpusets, LMKD properties, minfree, or ZRAM size.
++# Global Strategy 1.0 controller for PLG110.
++# It maps actual policy nodes, classifies scenes, observes FPSGO/MBrain/ORMS,
++# protects memory under reclaim pressure, and restores every touched node.
+ 
+ SCRIPT_DIR=${0%/*}
+ MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
+ DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
+ STATE_DIR="$DATA_DIR/state"
+-STATE_FILE="$STATE_DIR/original.tsv"
++STATE_FILE="$STATE_DIR/global_original.tsv"
+ ACTIVE_FILE="$DATA_DIR/active_profile"
+-PID_FILE="$STATE_DIR/daemon.pid"
++PID_FILE="$STATE_DIR/global_controller.pid"
+ LOG_FILE="$DATA_DIR/logs/optimizer.log"
+-
+ mkdir -p "$STATE_DIR" "$DATA_DIR/logs" 2>/dev/null
+ 
+-log() {
+-    printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE"
+-}
+-
+-die() {
+-    echo "optimizer: $*" >&2
+-    log "ERROR: $*"
+-    exit 1
+-}
+-
+-ensure_root() {
+-    [ "$(id -u 2>/dev/null)" = "0" ] || die "root is required"
+-}
+-
+-valid_number() {
+-    printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'
+-}
+-
+-valid_binary() {
+-    [ "$1" = "0" ] || [ "$1" = "1" ]
+-}
++log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE"; }
++die() { echo "optimizer: $*" >&2; log "ERROR $*"; exit 1; }
++root_required() { [ "$(id -u 2>/dev/null)" = "0" ] || die 'root is required'; }
++valid_number() { printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'; }
+ 
+ save_original() {
+     path="$1"
++    tab=$(printf '\t')
+     [ -e "$path" ] || return 0
+     [ -r "$path" ] || return 0
+     [ -w "$path" ] || return 0
+-    grep -Fq "$path	" "$STATE_FILE" 2>/dev/null && return 0
+-    value=$(cat "$path" 2>/dev/null)
+-    printf '%s\t%s\n' "$path" "$value" >> "$STATE_FILE"
++    grep -Fq "${path}${tab}" "$STATE_FILE" 2>/dev/null && return 0
++    printf '%s\t%s\n' "$path" "$(cat "$path" 2>/dev/null)" >> "$STATE_FILE"
+ }
+ 
+ write_value() {
+     path="$1"
+     value="$2"
+-    [ -e "$path" ] || { log "SKIP absent $path"; return 0; }
+-    [ -w "$path" ] || { log "SKIP read-only $path"; return 0; }
++    [ -e "$path" ] || { log "SKIP absent path=$path"; return 0; }
++    [ -w "$path" ] || { log "SKIP readonly path=$path"; return 0; }
+     printf '%s' "$value" > "$path" 2>/dev/null
+     rc=$?
+-    if [ "$rc" -eq 0 ]; then
+-        log "SET $path=$value"
+-    else
+-        log "FAIL write $path=$value rc=$rc"
+-    fi
++    log "SET path=$path value=$value rc=$rc"
+     return "$rc"
+ }
+ 
+ save_targets() {
+     [ -f "$STATE_FILE" ] && return 0
+-    : > "$STATE_FILE" || die "cannot create $STATE_FILE"
++    : > "$STATE_FILE" || die 'state file create failed'
+     save_original /proc/sys/vm/swappiness
+     save_original /dev/cpuctl/top-app/cpu.uclamp.min
+     save_original /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive
+@@ -75,139 +53,90 @@     chmod 0600 "$STATE_FILE" 2>/dev/null
+ }
+ 
+-apply_base() {
+-    write_value /proc/sys/vm/swappiness "$SWAPPINESS"
+-    write_value /dev/cpuctl/top-app/cpu.uclamp.min "$TOP_APP_UCLAMP_MIN"
+-    [ -n "${TOP_APP_LATENCY_SENSITIVE:-}" ] && write_value /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive "$TOP_APP_LATENCY_SENSITIVE"
+-    write_value /dev/cpuctl/foreground/cpu.uclamp.min "$FOREGROUND_UCLAMP_MIN"
+-    [ -n "${FOREGROUND_LATENCY_SENSITIVE:-}" ] && write_value /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive "$FOREGROUND_LATENCY_SENSITIVE"
+-    write_value /dev/cpuctl/camera/cpu.uclamp.min "$CAMERA_UCLAMP_MIN"
+-    write_value /dev/cpuctl/camera-daemon/cpu.uclamp.min "$CAMERA_DAEMON_UCLAMP_MIN"
++load_profile() {
++    profile="$1"
++    PROFILE_FILE="$MODDIR/config/$profile.conf"
++    [ -f "$PROFILE_FILE" ] || die "unknown profile=$profile"
++    . "$PROFILE_FILE"
++    APPS_FILE="$MODDIR/config/apps.conf"
++    [ -f "$APPS_FILE" ] && . "$APPS_FILE"
++    [ "${OPTIMIZER_ENABLED:-0}" = "1" ] || die "profile analyzer-only=$profile"
++    valid_number "${BASE_SWAPPINESS:-}" || die 'invalid BASE_SWAPPINESS'
++    valid_number "${SCENE_DESKTOP_TOP:-}" || die 'invalid SCENE_DESKTOP_TOP'
++    valid_number "${SCENE_TOUCH_TOP:-}" || die 'invalid SCENE_TOUCH_TOP'
+ }
+ 
+-apply_recovery() {
+-    write_value /proc/sys/vm/swappiness "$RECOVERY_SWAPPINESS"
+-    write_value /dev/cpuctl/top-app/cpu.uclamp.min "$RECOVERY_TOP_APP_UCLAMP_MIN"
+-    [ -n "${RECOVERY_TOP_APP_LATENCY_SENSITIVE:-}" ] && write_value /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive "$RECOVERY_TOP_APP_LATENCY_SENSITIVE"
+-    write_value /dev/cpuctl/foreground/cpu.uclamp.min "$RECOVERY_FOREGROUND_UCLAMP_MIN"
+-    [ -n "${RECOVERY_FOREGROUND_LATENCY_SENSITIVE:-}" ] && write_value /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive "$RECOVERY_FOREGROUND_LATENCY_SENSITIVE"
+-}
+-
+-restore_base() {
+-    apply_base
++apply_base() {
++    write_value /proc/sys/vm/swappiness "${BASE_SWAPPINESS:-60}"
++    write_value /dev/cpuctl/top-app/cpu.uclamp.min "${SCENE_DESKTOP_TOP:-5.00}"
++    write_value /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive "${SCENE_LATENCY:-0}"
++    write_value /dev/cpuctl/foreground/cpu.uclamp.min "${SCENE_FOREGROUND_IDLE:-0.00}"
++    write_value /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive "${SCENE_LATENCY:-0}"
++    write_value /dev/cpuctl/camera/cpu.uclamp.min "${CAMERA_UCLAMP_MIN:-5.00}"
++    write_value /dev/cpuctl/camera-daemon/cpu.uclamp.min "${CAMERA_DAEMON_UCLAMP_MIN:-2.00}"
+ }
+ 
+ restore_original() {
+-    [ -f "$STATE_FILE" ] || {
+-        log "RESTORE no state file"
+-        return 0
+-    }
+-    while IFS="	" read -r path value; do
++    [ -f "$STATE_FILE" ] || return 0
++    tab=$(printf '\t')
++    while IFS="$tab" read -r path value; do
+         [ -n "$path" ] || continue
+         write_value "$path" "$value"
+     done < "$STATE_FILE"
+ }
+ 
+-stop_daemon() {
++stop_controller() {
+     if [ -f "$PID_FILE" ]; then
+         pid=$(cat "$PID_FILE" 2>/dev/null)
+-        case "$pid" in
+-            ''|*[!0-9]*) ;;
+-            *) kill "$pid" 2>/dev/null || true; sleep 1 ;;
+-        esac
++        case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || true; sleep 1 ;; esac
+         rm -f "$PID_FILE" 2>/dev/null
+     fi
+ }
+ 
+-get_focus() {
+-    dumpsys activity activities 2>/dev/null \
+-        | grep -m 1 'mFocusedApp=' \
+-        | sed -n 's/.* u0 \([^ ]*\).*/\1/p'
+-}
+-
+-daemon_loop() {
+-    profile="$1"
+-    [ -f "$STATE_FILE" ] || die "no saved optimizer state"
+-    trap 'restore_original; rm -f "$PID_FILE" 2>/dev/null; exit 0' INT TERM
+-    echo "$$" > "$PID_FILE"
+-    previous=$(get_focus)
+-    log "DAEMON start profile=$profile previous=$previous"
+-    while [ -f "$ACTIVE_FILE" ]; do
+-        current=$(get_focus)
+-        if [ -n "$previous" ] && [ "$previous" != "$current" ] \
+-            && printf '%s' "$previous" | grep -Fq "$CAMERA_PACKAGE"; then
+-            log "RECOVERY start from=$previous to=$current sec=$RECOVERY_SEC"
+-            apply_recovery
+-            elapsed=0
+-            while [ "$elapsed" -lt "$RECOVERY_SEC" ] && [ -f "$ACTIVE_FILE" ]; do
+-                sleep 1
+-                elapsed=$((elapsed + 1))
+-            done
+-            restore_base
+-            log "RECOVERY end"
+-        fi
+-        previous="$current"
+-        sleep "${POLL_SEC:-1}"
+-    done
+-    rm -f "$PID_FILE" 2>/dev/null
+-}
+-
+ apply_profile() {
+     profile="$1"
+-    config="$MODDIR/config/$profile.conf"
+-    [ -f "$config" ] || die "unknown profile: $profile"
+-    . "$config"
+-    [ "${OPTIMIZER_ENABLED:-0}" = "1" ] || die "profile $profile is analyzer-only"
+-    valid_number "${SWAPPINESS:-}" || die "invalid SWAPPINESS"
+-    valid_number "${TOP_APP_UCLAMP_MIN:-}" || die "invalid TOP_APP_UCLAMP_MIN"
+-    valid_number "${FOREGROUND_UCLAMP_MIN:-}" || die "invalid FOREGROUND_UCLAMP_MIN"
+-    [ -z "${TOP_APP_LATENCY_SENSITIVE:-}" ] || valid_binary "$TOP_APP_LATENCY_SENSITIVE" || die "invalid TOP_APP_LATENCY_SENSITIVE"
+-    [ -z "${FOREGROUND_LATENCY_SENSITIVE:-}" ] || valid_binary "$FOREGROUND_LATENCY_SENSITIVE" || die "invalid FOREGROUND_LATENCY_SENSITIVE"
+-    [ -z "${RECOVERY_TOP_APP_LATENCY_SENSITIVE:-}" ] || valid_binary "$RECOVERY_TOP_APP_LATENCY_SENSITIVE" || die "invalid RECOVERY_TOP_APP_LATENCY_SENSITIVE"
+-    [ -z "${RECOVERY_FOREGROUND_LATENCY_SENSITIVE:-}" ] || valid_binary "$RECOVERY_FOREGROUND_LATENCY_SENSITIVE" || die "invalid RECOVERY_FOREGROUND_LATENCY_SENSITIVE"
+-    ensure_root
+-    stop_daemon
++    load_profile "$profile"
++    root_required
++    stop_controller
+     save_targets
++    sh "$SCRIPT_DIR/node_map.sh" --discover >> "$LOG_FILE" 2>&1
+     apply_base
+     printf '%s\n' "$profile" > "$ACTIVE_FILE"
+     chmod 0600 "$ACTIVE_FILE" 2>/dev/null
+-    log "APPLY profile=$profile swappiness=$SWAPPINESS top_app_min=$TOP_APP_UCLAMP_MIN foreground_min=$FOREGROUND_UCLAMP_MIN"
+-    if [ "${RECOVERY_ENABLED:-0}" = "1" ] && [ "${NO_DAEMON:-}" != "--no-daemon" ]; then
+-        # Detach from the module manager/adb shell so the watcher survives
+-        # the launcher process leaving. The module service still owns it.
+-        nohup setsid sh "$SCRIPT_DIR/optimizer.sh" --daemon "$profile" \
+-            </dev/null >> "$DATA_DIR/logs/recovery_daemon.log" 2>&1 &
+-        log "DAEMON launch requested"
++    log "APPLY profile=$profile"
++    if [ "${NO_DAEMON:-}" != '--no-daemon' ] && [ "${ENGINE_ENABLED:-0}" = "1" ]; then
++        nohup setsid sh "$SCRIPT_DIR/global_controller.sh" --daemon "$profile" \
++            </dev/null >> "$DATA_DIR/logs/global_controller.log" 2>&1 &
++        log 'ENGINE launch requested'
+     fi
+ }
+ 
+ restore_all() {
+-    ensure_root
+-    stop_daemon
++    root_required
++    stop_controller
+     rm -f "$ACTIVE_FILE" 2>/dev/null
++    sh "$SCRIPT_DIR/fpsgo_bridge.sh" --restore >> "$LOG_FILE" 2>&1
++    sh "$SCRIPT_DIR/node_map.sh" --restore >> "$LOG_FILE" 2>&1
+     restore_original
+-    log "RESTORE complete"
+-    echo "optimizer restored to saved baseline"
++    log 'RESTORE complete'
++    echo 'global strategy restored to saved baseline'
+ }
+ 
+ case "$1" in
+     --apply)
+         NO_DAEMON="${3:-}"
+-        apply_profile "${2:-smooth}"
+-        echo "optimizer applied: ${2:-smooth}"
++        apply_profile "${2:-global_strategy}"
++        echo "global strategy applied: ${2:-global_strategy}"
+         ;;
+     --restore)
+         restore_all
+         ;;
+     --daemon)
+-        profile="${2:-smooth}"
+-        config="$MODDIR/config/$profile.conf"
+-        [ -f "$config" ] || die "unknown profile: $profile"
+-        . "$config"
+-        daemon_loop "$profile"
++        load_profile "${2:-global_strategy}"
++        exec sh "$SCRIPT_DIR/global_controller.sh" --daemon "${2:-global_strategy}"
+         ;;
+     *)
+-        echo "usage: $0 --apply balanced|smooth|global|performance | --restore | --daemon PROFILE" >&2
++        echo "usage: $0 --apply global_strategy [--no-daemon] | --restore | --daemon global_strategy" >&2
+         exit 2
+         ;;
+-esac
++ esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/resource_guard.sh+++ FindX9ProGlobalStrategy/scripts/resource_guard.sh@@ -0,0 +1,108 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++PROFILE_FILE=${PROFILE_FILE:-$MODDIR/config/global_strategy.conf}
++[ -f "$PROFILE_FILE" ] && . "$PROFILE_FILE"
++STATE_DIR="$DATA_DIR/state"
++GUARD_STATE="$STATE_DIR/resource_guard.tsv"
++mkdir -p "$STATE_DIR" "$DATA_DIR/logs" 2>/dev/null
++
++field() { printf '%s\n' "$METRIC_LINE" | awk -v k="$1" '{for (i=1;i<=NF;i++) if ($i ~ ("^" k "=")) {sub("^" k "=", "", $i); print $i; exit}}'; }
++gt() { awk -v a="$1" -v b="$2" 'BEGIN {if (a == "" || b == "") exit 1; exit !(a > b)}'; }
++lt() { awk -v a="$1" -v b="$2" 'BEGIN {if (a == "" || b == "") exit 1; exit !(a < b)}'; }
++num() { printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'; }
++
++load_state() {
++    HIGH_COUNT=0
++    RECOVER_COUNT=0
++    MEM_STATE=NORMAL
++    PREV_PGSCAN=0
++    [ -f "$GUARD_STATE" ] || return 0
++    while IFS="=" read -r k v; do
++        case "$k" in
++            high_count) HIGH_COUNT="$v" ;;
++            recover_count) RECOVER_COUNT="$v" ;;
++            mem_state) MEM_STATE="$v" ;;
++            prev_pgscan) PREV_PGSCAN="$v" ;;
++        esac
++    done < "$GUARD_STATE"
++}
++
++save_state() {
++    {
++        echo "high_count=$HIGH_COUNT"
++        echo "recover_count=$RECOVER_COUNT"
++        echo "mem_state=$MEM_STATE"
++        echo "prev_pgscan=$PREV_PGSCAN"
++    } > "$GUARD_STATE"
++}
++
++metric_line() {
++    METRIC_LINE=$(sh "$SCRIPT_DIR/metrics.sh" --line 2>/dev/null | head -n 1)
++}
++
++resource_class() {
++    gpu=$(field gpu_busy)
++    io=$(field psi_io_some)
++    cpu=$(field psi_cpu_some)
++    if num "$gpu" && gt "$gpu" "${GPU_BUSY_HIGH:-80}"; then
++        echo GPU_BOUND
++    elif num "$io" && gt "$io" "${IO_PSI_HIGH:-5.0}"; then
++        echo IO_BOUND
++    elif num "$cpu" && gt "$cpu" "${CPU_PSI_HIGH:-8.0}"; then
++        echo CPU_BOUND
++    else
++        echo BALANCED
++    fi
++}
++
++memory_step() {
++    metric_line
++    mem=$(field mem_available_kb)
++    swap=$(field swap_free_kb)
++    psi_some=$(field psi_mem_some)
++    psi_full=$(field psi_mem_full)
++    camera_pss=$(field camera_pss_kb)
++    pgscan=$(field pgscan_direct)
++    zram_pct=$(field zram_used_pct)
++    load_state
++
++    storm=0
++    if num "$mem" && lt "$mem" "${MEM_AVAILABLE_LOW_KB:-1048576}"; then storm=1; fi
++    if num "$swap" && lt "$swap" "${SWAP_FREE_LOW_KB:-524288}"; then storm=1; fi
++    if num "$psi_some" && gt "$psi_some" "${PSI_MEM_SOME_HIGH:-5.0}"; then storm=1; fi
++    if num "$psi_full" && gt "$psi_full" "${PSI_MEM_FULL_HIGH:-0.5}"; then storm=1; fi
++    if num "$camera_pss" && gt "$camera_pss" "${PSS_CAMERA_HIGH_KB:-1048576}"; then storm=1; fi
++    pgscan_delta=0
++    if num "$pgscan" && num "$PREV_PGSCAN" && [ "$PREV_PGSCAN" -gt 0 ] 2>/dev/null && gt "$pgscan" "$PREV_PGSCAN"; then pgscan_delta=$((pgscan - PREV_PGSCAN)); fi
++    PREV_PGSCAN="${pgscan:-$PREV_PGSCAN}"
++    if num "$zram_pct" && gt "$zram_pct" "${ZRAM_USED_PCT_HIGH:-75}"; then
++        if (num "$psi_some" && gt "$psi_some" "${PSI_MEM_SOME_HIGH:-5.0}") || (num "$mem" && lt "$mem" "${MEM_AVAILABLE_LOW_KB:-1048576}"); then storm=1; fi
++    fi
++    if [ "$pgscan_delta" -gt "${RECLAIM_DELTA_HIGH:-64}" ] 2>/dev/null; then storm=1; fi
++
++    if [ "$storm" -eq 1 ]; then
++        HIGH_COUNT=$((HIGH_COUNT + 1))
++        RECOVER_COUNT=0
++        [ "$HIGH_COUNT" -ge 3 ] && MEM_STATE=RECLAIM_STORM
++    else
++        RECOVER_COUNT=$((RECOVER_COUNT + 1))
++        HIGH_COUNT=0
++        [ "$RECOVER_COUNT" -ge 5 ] && MEM_STATE=NORMAL
++    fi
++    save_state
++    echo "MEM_STATE=$MEM_STATE mem_available_kb=$mem swap_free_kb=$swap psi_some=$psi_some psi_full=$psi_full camera_pss_kb=$camera_pss pgscan_direct=$pgscan pgscan_delta=$pgscan_delta zram_used_pct=$zram_pct"
++}
++
++case "$1" in
++    --classify)
++        metric_line
++        echo "RESOURCE_STATE=$(resource_class) METRICS=$METRIC_LINE"
++        ;;
++    --memory|--step)
++        memory_step
++        ;;
++    *) echo "usage: $0 --classify | --memory" >&2; exit 2 ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/scripts/run_test.sh+++ FindX9ProGlobalStrategy/scripts/run_test.sh@@ -1,7 +1,7 @@ #!/system/bin/sh
+ 
+ SCRIPT_DIR=${0%/*}
+-PROFILE=stock
++PROFILE=${PROFILE:-stock}
+ . "$SCRIPT_DIR/common.sh"
+ 
+ ensure_root || exit 1
+@@ -16,7 +16,7 @@ RUN_DIR="$RUN_DIR"
+ mkdir -p "$RUN_DIR/stages" "$RUN_DIR/logs" 2>/dev/null
+ echo "run_id=$RUN_ID" > "$RUN_DIR/metadata.txt"
+-echo "profile=stock" >> "$RUN_DIR/metadata.txt"
++echo "profile=$PROFILE" >> "$RUN_DIR/metadata.txt"
+ echo "start=$(ts)" >> "$RUN_DIR/metadata.txt"
+ echo "mode=$MODE" >> "$RUN_DIR/metadata.txt"
+ 
+@@ -40,6 +40,10 @@         printf 'stage=%s ' "$stage"
+         sh "$SCRIPT_DIR/thermal_monitor.sh" --line
+     } >> "$RUN_DIR/thermal.log" 2>&1
++    {
++        printf 'stage=%s ' "$stage"
++        sh "$SCRIPT_DIR/metrics.sh" --line
++    } >> "$RUN_DIR/resource.log" 2>&1
+     {
+         printf 'stage=%s ' "$stage"
+         sh "$SCRIPT_DIR/frame_monitor.sh" --line
+@@ -76,6 +80,8 @@     sh "$SCRIPT_DIR/cpu_monitor.sh" --snapshot "$dir" >> "$RUN_DIR/logs/snapshot.log" 2>&1
+     sh "$SCRIPT_DIR/thermal_monitor.sh" --snapshot "$dir" >> "$RUN_DIR/logs/snapshot.log" 2>&1
+     sh "$SCRIPT_DIR/frame_monitor.sh" --snapshot "$dir" >> "$RUN_DIR/logs/snapshot.log" 2>&1
++    sh "$SCRIPT_DIR/metrics.sh" --snapshot "$dir" >> "$RUN_DIR/logs/snapshot.log" 2>&1
++    sh "$SCRIPT_DIR/stack_probe.sh" --probe "$dir/stack.txt" >> "$RUN_DIR/logs/snapshot.log" 2>&1
+ }
+ 
+ if [ "$MODE" = stage ]; then
+
+--- FindX9ProPerformanceKitGlobal/scripts/stack_probe.sh+++ FindX9ProGlobalStrategy/scripts/stack_probe.sh@@ -0,0 +1,52 @@+#!/system/bin/sh
++
++SCRIPT_DIR=${0%/*}
++MODDIR=${MODDIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)}
++DATA_DIR=${DATA_DIR:-/data/adb/FindX9ProOptimizer}
++OUT_DIR="$DATA_DIR/stack"
++mkdir -p "$OUT_DIR" "$DATA_DIR/logs" 2>/dev/null
++
++timestamp() { date '+%Y-%m-%dT%H:%M:%S%z'; }
++
++probe() {
++    out="${1:-$OUT_DIR/stack_$(date +%Y%m%d_%H%M%S).txt}"
++    {
++        echo "timestamp=$(timestamp)"
++        echo "=== services ==="
++        getprop | grep -E 'init\.svc\.(fpsgo|mtk-mbrain|mtkpower|mtkpower_applist|thermal_core|thermald|vendor\.oplus\.orms|vendor\.urcc|oplus\.performance|thermal-mediatek)' 2>/dev/null
++        echo "=== power properties ==="
++        getprop | grep -E 'vendor\.powerhal|vendor\.mb|vendor\.oplus\.urcc|sys\.oplus\.cpuctl|hybridswap|nandswap' 2>/dev/null
++        echo "=== binder services ==="
++        service list 2>/dev/null | grep -Ei 'power|orms|mbrain|urcc|thermal|fps' | head -n 120
++        echo "=== node map ==="
++        sh "$SCRIPT_DIR/node_map.sh" --discover 2>&1
++        echo "=== fpsgo nodes ==="
++        for p in \
++            /sys/module/mtk_fpsgo_v8/parameters/exp_fps_raw_enable \
++            /sys/module/mtk_fpsgo_v8/parameters/exp_fps_disp_enable \
++            /sys/module/mtk_fpsgo_v8/parameters/rescue_enhance_f \
++            /sys/module/mtk_fpsgo_v8/parameters/rescue_percent \
++            /sys/kernel/fpsgo/common/fpsgo_enable \
++            /sys/kernel/fpsgo/common/force_onoff \
++            /sys/kernel/fpsgo/fbt/boost_ta \
++            /sys/kernel/fpsgo/fbt/rescue_enable; do
++            if [ -e "$p" ]; then echo "$p=$(cat "$p" 2>/dev/null)"; else echo "$p=MISSING"; fi
++        done
++        echo "=== cpu policies ==="
++        for p in /sys/devices/system/cpu/cpufreq/policy*; do
++            [ -d "$p" ] || continue
++            echo "--- $p"
++            for f in related_cpus scaling_governor scaling_min_freq scaling_max_freq scaling_cur_freq; do
++                echo -n "$f="; cat "$p/$f" 2>/dev/null
++            done
++        done
++        echo "=== resource line ==="
++        sh "$SCRIPT_DIR/metrics.sh" --line 2>&1
++    } > "$out" 2>&1
++    printf '%s\n' "$out"
++}
++
++case "$1" in
++    --probe|--snapshot) probe "${2:-}" ;;
++    *) echo "usage: $0 --probe [FILE]" >&2; exit 2 ;;
++esac
+
+--- FindX9ProPerformanceKitGlobal/service.sh+++ FindX9ProGlobalStrategy/service.sh@@ -9,7 +9,7 @@ if [ -f "$DATA_DIR/active_profile" ]; then
+     profile=$(cat "$DATA_DIR/active_profile" 2>/dev/null)
+     case "$profile" in
+-        balanced|smooth|global|performance)
++        balanced|smooth|global|global_strategy|performance)
+             sh "$MODDIR/scripts/optimizer.sh" --apply "$profile" --no-daemon \
+                 >> "$DATA_DIR/logs/optimizer_boot.log" 2>&1
+             exec sh "$MODDIR/scripts/optimizer.sh" --daemon "$profile" \
+

@@ -1,0 +1,6 @@
+id=FindX9ProOptimizer
+name=Find X9 Pro Global Strategy - MTK Adaptive Bridge
+version=1.0.0-global-strategy
+versionCode=1000
+author=Codex
+description=Adaptive MTK scene, node-map, FPSGO and memory guard with GPU DDR UFS probes and rollback
