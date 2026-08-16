@@ -4,8 +4,8 @@
 
 | 项目 | 值 |
 |---|---|
-| 文件 | `FindX9ProGlobalStrategy-1.1.0-r6-final2.zip` |
-| SHA-256 | `6ECE5FE7ED33EE0F334616472746A2E922875F04F1A39BA8B9705DCA3115C0DC` |
+| 文件 | `FindX9ProGlobalStrategy-1.1.0-r6-final4.zip` |
+| SHA-256 | `0BC76BEC87287BD2D4CD70C088DD6D2D7000E9B8692D0886019B117984FF9428` |
 | 压缩包文件集 | `FILE_SET_EQUAL=True` |
 | Shell syntax | `HOST_SH_SYNTAX=PASS`、`REMOTE_SH_SYNTAX=PASS` |
 
@@ -36,7 +36,25 @@ AB_BASELINE_EXIT_STATUS=0
 AB_CANDIDATE_EXIT_STATUS=0
 AB_EXIT_STATUS=0
 AB_AUTO_ROLLBACK_EXIT_STATUS=0
-AB_OLD_PROFILE_REAPPLY_EXIT_STATUS=0
+AB_EXPLICIT_STAGED_ROLLBACK_EXIT_STATUS=0
 ```
+
+## 全量 APP 留存边界
+
+```text
+launchable_packages=115
+individual_pass=50
+individual_psi_spike=44
+individual_reclaim_pressure=17
+individual_focus_fail=4
+lowest_mem_available_kb=2963260
+highest_single_app_pss_kb=1981178
+chain_first_limit_at=9
+chain_previous_apps_retained=8
+chain_mem_available_kb=4281916
+chain_oom_kill=3
+```
+
+结论：单 APP 扫描没有到达物理 RAM 极限；连续留存在仍有约 4.28GB MemAvailable 时出现 reclaim/PSI 边界。顺序 A/B 的候选段有一次 OOM 计数增量，所以候选优化保持手动激活，不在后台自动打开。
 
 原始验证记录保存在本地工作区，GitHub 仓库只保留本摘要，避免把设备序列号、原始 logcat 和完整系统包一起公开。

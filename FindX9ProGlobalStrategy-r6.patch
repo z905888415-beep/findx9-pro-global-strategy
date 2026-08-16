@@ -1,18 +1,13 @@
---- R5/module.prop+++ R6/module.prop@@ -1,6 +1,6 @@ id=FindX9ProOptimizer
- name=Find X9 Pro Global Strategy - MTK Adaptive Bridge
--version=1.0.0-global-strategy
--versionCode=1000
-+version=1.1.0-global-strategy-r6
-+versionCode=1100
- author=Codex
--description=Adaptive MTK scene, node-map, FPSGO and memory guard with GPU DDR UFS probes and rollback
-+description=Adaptive MTK scene, node-map, FPSGO and memory guard with verified app switching, GPU DDR UFS probes and rollback
-\n--- R5/README.md+++ R6/README.md@@ -1,4 +1,4 @@-# Find X9 Pro Global Strategy 1.0 — PLG110 / Dimensity
+--- R5/README.md
++++ R6/README.md
+@@ -1,4 +1,4 @@
+-# Find X9 Pro Global Strategy 1.0 — PLG110 / Dimensity
 +# Find X9 Pro Global Strategy R6 — PLG110 / Dimensity
- 
+
  ## Purpose
- 
-@@ -20,9 +20,18 @@   MBrain, ORMS, URCC and thermal service state. Existing FPSGO raw/display
+
+@@ -20,9 +20,18 @@
+   MBrain, ORMS, URCC and thermal service state. Existing FPSGO raw/display
    nodes receive a short scene hint and are restored on transition.
  - `resource_guard.sh` and `metrics.sh`: sample PSI, MemAvailable, SwapFree,
 -  ZRAM usage, reclaim counters, camera PSS, GPU load/frequency, DDR load and
@@ -31,17 +26,20 @@
 +  and ranks the apps that approach the memory-pressure thresholds. It is an
 +  analyzer pass and does not alter scheduler or thermal controls.
  - `rollback.sh`: stops the controller and restores every saved node.
- 
+
  ## Control boundary
-@@ -47,5 +56,17 @@ 
+@@ -47,5 +56,19 @@
+
     `sh /data/adb/modules/FindX9ProOptimizer/scripts/rollback.sh`
- 
+
 +5. Sweep all launchable apps and locate the memory-retention boundary:
 +
 +   `sh /data/adb/modules/FindX9ProOptimizer/scripts/app_sweep.sh --run`
 +
 +   For a short smoke test use `APP_SWEEP_MAX_APPS=8`; the full run writes a
 +   TSV summary and ranked report under `/data/adb/FindX9ProOptimizer/app_sweep/`.
++   `RECLAIM_PRESSURE` means a memory/reclaim threshold was crossed; a PSI-only
++   transient is reported separately as `PSI_SPIKE`.
 +   To measure the recents-retention limit without force-stopping between
 +   launches, run `app_sweep.sh --chain`; the chain stops at the first configured
 +   memory/reclaim threshold and then cleans up the packages it launched.
@@ -51,7 +49,33 @@
 +frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records. A run
 +with a failed focus validation exits with status 3 and lists the invalid stage
 +in `metadata.txt`.
-\n--- R5/scripts/app_sweep.sh+++ R6/scripts/app_sweep.sh@@ -0,0 +1,356 @@+#!/system/bin/sh
+--- R5/customize.sh
++++ R6/customize.sh
+@@ -2,7 +2,7 @@
+
+ ui_print "*******************************"
+ ui_print " Find X9 Pro Performance Kit"
+-ui_print " Global Strategy 1.0 - MTK Adaptive Bridge"
++ui_print " Global Strategy R6 - MTK Adaptive Bridge"
+ ui_print " No optimizer is enabled until applied"
+ ui_print "*******************************"
+
+--- R5/module.prop
++++ R6/module.prop
+@@ -1,6 +1,6 @@
+ id=FindX9ProOptimizer
+ name=Find X9 Pro Global Strategy - MTK Adaptive Bridge
+-version=1.0.0-global-strategy
+-versionCode=1000
++version=1.1.0-global-strategy-r6
++versionCode=1100
+ author=Codex
+-description=Adaptive MTK scene, node-map, FPSGO and memory guard with GPU DDR UFS probes and rollback
++description=Adaptive MTK scene, node-map, FPSGO and memory guard with verified app switching, GPU DDR UFS probes and rollback
+--- R5/scripts/app_sweep.sh
++++ R6/scripts/app_sweep.sh
+@@ -0,0 +1,363 @@
++#!/system/bin/sh
 +
 +# Read-only memory-retention sweep for every launchable package. It launches
 +# apps only to measure focus, PSS, reclaim and post-switch retention; it does
@@ -70,6 +94,7 @@
 +MAX_APPS=${APP_SWEEP_MAX_APPS:-0}
 +USER_ONLY=${APP_SWEEP_USER_ONLY:-0}
 +FAST_MODE=${APP_SWEEP_FAST:-1}
++CHAIN_RECLAIM_DELTA=${APP_SWEEP_CHAIN_RECLAIM_DELTA:-4096}
 +COMPONENTS_FILE="$OUT_DIR/launcher_components.txt"
 +PACKAGES_FILE="$OUT_DIR/packages.txt"
 +DISABLED_FILE="$OUT_DIR/disabled.txt"
@@ -191,7 +216,8 @@
 +    awk -F '\t' -v low_mem="${MEM_AVAILABLE_LOW_KB:-1048576}" \
 +        -v low_swap="${SWAP_FREE_LOW_KB:-524288}" \
 +        -v high_psi="${PSI_MEM_FULL_HIGH:-0.5}" \
-+        -v high_zram="${ZRAM_USED_PCT_HIGH:-75}" '
++        -v high_zram="${ZRAM_USED_PCT_HIGH:-75}" \
++        -v high_reclaim="${RECLAIM_DELTA_HIGH:-64}" '
 +        NR == 1 {next}
 +        function n(v) {return v ~ /^[0-9]+([.][0-9]+)?$/}
 +        {
@@ -212,7 +238,8 @@
 +            delta_oom=(n(last_oom) && n(pre_oom)) ? last_oom-pre_oom : "NA"
 +            status="PASS"
 +            if (launch_rc != 0 || launch_valid != 1) status="FOCUS_FAIL"
-+            if ((have_mem && min_mem < low_mem) || (have_swap && min_swap < low_swap) || max_psi > high_psi || max_zram > high_zram) status="MEM_PRESSURE"
++            if ((have_mem && min_mem < low_mem) || (have_swap && min_swap < low_swap) || max_zram > high_zram || (n(delta_scan) && delta_scan > high_reclaim) || (n(delta_oom) && delta_oom > 0)) status="RECLAIM_PRESSURE"
++            else if (max_psi > high_psi) status="PSI_SPIKE"
 +            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", \
 +                $3, $4, launch_rc, launch_focus, max_pss+0, min_mem+0, min_swap+0, max_psi+0, max_zram+0, delta_swap, delta_scan, delta_out, status
 +        }
@@ -224,7 +251,7 @@
 +    component="$2"
 +    INDEX=$3
 +    CURRENT_FILE="$OUT_DIR/app_${INDEX}.tsv"
-+    printf 'seq\tphase\tpackage\tcomponent\tlaunch_rc\tfocus_pkg\tfocus_valid\tapp_pss_kb\tmem_available_kb\tswap_free_kb\tpsi_mem_some\tpsi_mem_full\tpswpout\tpgscan_direct\toom_kill\tzram_used_pc\n' > "$CURRENT_FILE"
++    printf 'seq\tphase\tpackage\tcomponent\tlaunch_rc\tfocus_pkg\tfocus_valid\tapp_pss_kb\tmem_available_kb\tswap_free_kb\tpsi_mem_some\tpsi_mem_full\tpswpout\tpgscan_direct\toom_kill\tzram_used_pct\n' > "$CURRENT_FILE"
 +    input keyevent 3 >/dev/null 2>&1
 +    sleep 1
 +    am force-stop "$pkg" >/dev/null 2>&1
@@ -332,6 +359,7 @@
 +    count=0
 +    limit_at=0
 +    baseline_oom=''
++    baseline_scan=''
 +    total=$(wc -l < "$PACKAGES_FILE" 2>/dev/null)
 +    log "CHAIN start packages=$total hold_sec=${CHAIN_HOLD_SEC:-1} stop_on_pressure=${CHAIN_STOP_ON_PRESSURE:-1}"
 +    while read -r pkg; do
@@ -343,7 +371,7 @@
 +        [ "$MAX_APPS" -gt 0 ] 2>/dev/null && [ "$count" -ge "$MAX_APPS" ] && break
 +        count=$((count + 1))
 +        alive_before=$(chain_count_alive "$chain_packages")
-+        monkey -p "$pkg" > "$OUT_DIR/chain_monkey.log" 2>&1
++        monkey -p "$pkg" 1 > "$OUT_DIR/chain_monkey.log" 2>&1
 +        launch_rc=$?
 +        sleep "${CHAIN_HOLD_SEC:-1}"
 +        if [ "$FAST_MODE" = 1 ]; then metric=$(fast_metric_line); else metric=$(sh "$SCRIPT_DIR/metrics.sh" --line 2>/dev/null | head -n 1); fi
@@ -362,15 +390,18 @@
 +        pgscan=$(metric_field "$metric" pgscan_direct)
 +        oom=$(metric_field "$metric" oom_kill)
 +        [ -n "$baseline_oom" ] || baseline_oom="$oom"
++        [ -n "$baseline_scan" ] || baseline_scan="$pgscan"
 +        status=CONTINUE
 +        if [ "$launch_rc" -ne 0 ] || [ "$focus_valid" -ne 1 ]; then status=FOCUS_FAIL; fi
 +        if (num "$mem" && [ "$mem" -lt "${MEM_AVAILABLE_LOW_KB:-1048576}" ]) \
 +            || (num "$swap" && [ "$swap" -lt "${SWAP_FREE_LOW_KB:-524288}" ]) \
-+            || (num "$psi_full" && awk -v a="$psi_full" -v b="${PSI_MEM_FULL_HIGH:-0.5}" 'BEGIN {exit !(a > b)}') \
 +            || (num "$zram" && awk -v a="$zram" -v b="${ZRAM_USED_PCT_HIGH:-75}" 'BEGIN {exit !(a > b)}') \
++            || (num "$pgscan" && num "$baseline_scan" && [ "$pgscan" -gt "$baseline_scan" ] && [ $((pgscan - baseline_scan)) -gt "$CHAIN_RECLAIM_DELTA" ] && num "$psi_full" && awk -v a="$psi_full" -v b="${PSI_MEM_FULL_HIGH:-0.5}" 'BEGIN {exit !(a > b)}') \
 +            || (num "$oom" && num "$baseline_oom" && [ "$oom" -gt "$baseline_oom" ]); then
 +            status=LIMIT_REACHED
 +            [ "$limit_at" -eq 0 ] && limit_at="$count"
++        elif num "$psi_full" && awk -v a="$psi_full" -v b="${PSI_MEM_FULL_HIGH:-0.5}" 'BEGIN {exit !(a > b)}'; then
++            status=PSI_SPIKE
 +        fi
 +        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
 +            "$count" "$pkg" "$component" "$launch_rc" "$focus_pkg" "$focus_valid" \
@@ -407,7 +438,10 @@
 +    --chain) chain_sweep ;;
 +    *) echo "usage: $0 --inventory | --run | --chain" >&2; exit 2 ;;
 +esac
-\n--- R5/scripts/global_report.sh+++ R6/scripts/global_report.sh@@ -11,6 +11,12 @@     echo
+--- R5/scripts/global_report.sh
++++ R6/scripts/global_report.sh
+@@ -11,6 +11,12 @@
+     echo
      echo "=== stage timeline ==="
      cat "$RUN_DIR/stages.log" 2>/dev/null
 +    echo
@@ -419,7 +453,8 @@
      echo
      echo "=== controller events ==="
      grep -E 'SCENE|POST_CAMERA|MEM_STATE|ENGINE' "$DATA_DIR/logs/global_controller.log" 2>/dev/null | tail -n 160
-@@ -26,5 +32,8 @@     echo
+@@ -26,5 +32,8 @@
+     echo
      echo "=== final nodes ==="
      find "$RUN_DIR" -name final_nodes.txt -o -name after_rollback.txt | while read -r f; do echo "--- $f"; cat "$f"; done
 +    echo
@@ -427,25 +462,32 @@
 +    grep -h -E 'gpu_info_raw=|gpu_freq_raw=|gpu_limit=|ddr_data_rate_mbps=|dvfsrc_curr_|ufs_monitor_enable=|sdc=' "$RUN_DIR"/resource.log "$RUN_DIR"/resource.txt "$RUN_DIR"/stages/*/resource.txt 2>/dev/null | tail -n 120
  } > "$OUT" 2>&1
  cat "$OUT"
-\n--- R5/scripts/memory_monitor.sh+++ R6/scripts/memory_monitor.sh@@ -7,6 +7,7 @@ 
+--- R5/scripts/memory_monitor.sh
++++ R6/scripts/memory_monitor.sh
+@@ -7,6 +7,7 @@
+
  write_counters() {
      out="$1"
 +    {
      memavail=$(get_meminfo_value MemAvailable)
      swaptotal=$(get_meminfo_value SwapTotal)
      swapfree=$(get_meminfo_value SwapFree)
-@@ -21,7 +22,8 @@     if [ -f /sys/block/zram0/mm_stat ]; then
+@@ -21,7 +22,8 @@
+     if [ -f /sys/block/zram0/mm_stat ]; then
          awk '{printf "zram_orig_data_kb\t%d\nzram_compr_data_kb\t%d\nzram_mem_used_kb\t%d\n", $1/1024, $2/1024, $3/1024}' /sys/block/zram0/mm_stat
      fi
 -} > "$out"
 +    } > "$out"
 +}
- 
+
  snapshot() {
      dir="${1:-$snapshot_dir}"
-\n--- R5/scripts/metrics.sh+++ R6/scripts/metrics.sh@@ -41,6 +41,17 @@     done
+--- R5/scripts/metrics.sh
++++ R6/scripts/metrics.sh
+@@ -41,6 +41,17 @@
+     done
  }
- 
+
 +compact_value() {
 +    path="$1"
 +    [ -f "$path" ] || return 1
@@ -460,7 +502,8 @@
  gpu_busy() {
      first_value \
          /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage \
-@@ -51,9 +62,22 @@ 
+@@ -51,9 +62,22 @@
+
  gpu_freq() {
      first_value \
 +        /sys/kernel/thermal/gpu_freq \
@@ -480,9 +523,10 @@
 +    awk -v k="$key" '$1 == k {print $3; exit}' \
 +        /sys/devices/platform/soc/1c100000.dvfsrc/1c100000.dvfsrc:dvfsrc-helper/dvfsrc_dump 2>/dev/null
  }
- 
+
  ddr_busy() {
-@@ -67,10 +91,18 @@     for path in /sys/block/*/stat; do
+@@ -67,10 +91,18 @@
+     for path in /sys/block/*/stat; do
          [ -f "$path" ] || continue
          name=$(basename "$(dirname "$path")")
 -        case "$name" in mmcblk*|sda|sdb|ufs*)
@@ -500,8 +544,9 @@
 +        printf 'ufs_%s=%s ' "$name" "$(value_or_na "$value")"
      done
  }
- 
-@@ -88,7 +120,10 @@ line() {
+
+@@ -88,7 +120,10 @@
+ line() {
      focus_value=$(focus)
      focus_pkg=$(printf '%s' "$focus_value" | cut -d/ -f1)
 -    echo "ts=$(date +%s) focus=$focus_value focus_pss_kb=$(pss_for "$focus_pkg") mem_available_kb=$(meminfo MemAvailable) swap_free_kb=$(meminfo SwapFree) swap_total_kb=$(meminfo SwapTotal) pgscan_kswapd=$(vmstat pgscan_kswapd) pgscan_direct=$(vmstat pgscan_direct) pgsteal_kswapd=$(vmstat pgsteal_kswapd) pgsteal_direct=$(vmstat pgsteal_direct) pswpin=$(vmstat pswpin) pswpout=$(vmstat pswpout) oom_kill=$(vmstat oom_kill) psi_mem_some=$(psi some /proc/pressure/memory) psi_mem_full=$(psi full /proc/pressure/memory) psi_io_some=$(psi some /proc/pressure/io) psi_cpu_some=$(psi some /proc/pressure/cpu) gpu_busy=$(gpu_busy) gpu_freq=$(gpu_freq) ddr_busy=$(ddr_busy) camera_pss_kb=$(pss_for "$CAMERA_PACKAGE") $(zram_stats)"
@@ -511,8 +556,9 @@
 +    echo "ts=$(date +%s) focus=$focus_value focus_pss_kb=$(value_or_na "$(pss_for "$focus_pkg")") mem_available_kb=$(value_or_na "$(meminfo MemAvailable)") swap_free_kb=$(value_or_na "$(meminfo SwapFree)") swap_total_kb=$(value_or_na "$(meminfo SwapTotal)") pgscan_kswapd=$(value_or_na "$(vmstat pgscan_kswapd)") pgscan_direct=$(value_or_na "$(vmstat pgscan_direct)") pgsteal_kswapd=$(value_or_na "$(vmstat pgsteal_kswapd)") pgsteal_direct=$(value_or_na "$(vmstat pgsteal_direct)") pswpin=$(value_or_na "$(vmstat pswpin)") pswpout=$(value_or_na "$(vmstat pswpout)") oom_kill=$(value_or_na "$(vmstat oom_kill)") psi_mem_some=$(value_or_na "$(psi some /proc/pressure/memory)") psi_mem_full=$(value_or_na "$(psi full /proc/pressure/memory)") psi_io_some=$(value_or_na "$(psi some /proc/pressure/io)") psi_cpu_some=$(value_or_na "$(psi some /proc/pressure/cpu)") gpu_busy=$(value_or_na "$gpu_busy_value") gpu_freq=$(value_or_na "$gpu_freq_value") ddr_busy=$(value_or_na "$ddr_busy_value") camera_pss_kb=$(value_or_na "$(pss_for "$CAMERA_PACKAGE")") gpu_info_raw=$(value_or_na "$(gpu_info_raw)") gpu_freq_raw=$(value_or_na "$(gpu_freq_raw)") gpu_atc_raw=$(value_or_na "$(gpu_atc_raw)") gpu_limit=$(value_or_na "$(gpu_limit)") ddr_data_rate_mbps=$(value_or_na "$(ddr_data_rate)") dvfsrc_curr_dvfs_opp=$(value_or_na "$(dvfsrc_dump_value CURR_DVFS_OPP)") dvfsrc_curr_dram_opp=$(value_or_na "$(dvfsrc_dump_value CURR_DRAM_OPP)") dvfsrc_curr_emi_opp=$(value_or_na "$(dvfsrc_dump_value CURR_EMI_OPP)") $(zram_stats) $(ufs_monitor_line)"
      ufs_io_ticks
  }
- 
-@@ -109,6 +144,21 @@         cat /sys/block/zram0/mm_stat /sys/block/zram0/io_stat /sys/block/zram0/disksize 2>/dev/null
+
+@@ -109,6 +144,21 @@
+         cat /sys/block/zram0/mm_stat /sys/block/zram0/io_stat /sys/block/zram0/disksize 2>/dev/null
          echo "=== ufs stat ==="
          ufs_io_ticks
 +        echo "=== gpu/ddr/ufs nodes ==="
@@ -532,9 +578,66 @@
 +        done
      } > "$dir/resource.txt" 2>&1
  }
- 
-\n--- R5/scripts/run_test.sh+++ R6/scripts/run_test.sh@@ -21,6 +21,59 @@ echo "mode=$MODE" >> "$RUN_DIR/metadata.txt"
- 
+
+--- R5/scripts/optimizer.sh
++++ R6/scripts/optimizer.sh
+@@ -1,6 +1,6 @@
+ #!/system/bin/sh
+
+-# Global Strategy 1.0 controller for PLG110.
++# Global Strategy R6 controller for the MTK three-cluster target.
+ # It maps actual policy nodes, classifies scenes, observes FPSGO/MBrain/ORMS,
+ # protects memory under reclaim pressure, and restores every touched node.
+
+@@ -18,6 +18,12 @@
+ die() { echo "optimizer: $*" >&2; log "ERROR $*"; exit 1; }
+ root_required() { [ "$(id -u 2>/dev/null)" = "0" ] || die 'root is required'; }
+ valid_number() { printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'; }
++normalize_profile() {
++    case "$1" in
++        global) printf '%s' 'global_strategy' ;;
++        *) printf '%s' "$1" ;;
++    esac
++}
+
+ save_original() {
+     path="$1"
+@@ -54,7 +60,7 @@
+ }
+
+ load_profile() {
+-    profile="$1"
++    profile=$(normalize_profile "$1")
+     PROFILE_FILE="$MODDIR/config/$profile.conf"
+     [ -f "$PROFILE_FILE" ] || die "unknown profile=$profile"
+     . "$PROFILE_FILE"
+@@ -125,15 +131,17 @@
+ case "$1" in
+     --apply)
+         NO_DAEMON="${3:-}"
+-        apply_profile "${2:-global_strategy}"
+-        echo "global strategy applied: ${2:-global_strategy}"
++        profile_arg=$(normalize_profile "${2:-global_strategy}")
++        apply_profile "$profile_arg"
++        echo "global strategy applied: $profile_arg"
+         ;;
+     --restore)
+         restore_all
+         ;;
+     --daemon)
+-        load_profile "${2:-global_strategy}"
+-        exec sh "$SCRIPT_DIR/global_controller.sh" --daemon "${2:-global_strategy}"
++        profile_arg=$(normalize_profile "${2:-global_strategy}")
++        load_profile "$profile_arg"
++        exec sh "$SCRIPT_DIR/global_controller.sh" --daemon "$profile_arg"
+         ;;
+     *)
+         echo "usage: $0 --apply global_strategy [--no-daemon] | --restore | --daemon global_strategy" >&2
+--- R5/scripts/run_test.sh
++++ R6/scripts/run_test.sh
+@@ -21,6 +21,59 @@
+ echo "mode=$MODE" >> "$RUN_DIR/metadata.txt"
+
  log_line "ANALYZER start mode=$MODE run_dir=$RUN_DIR"
 +
 +is_disabled() {
@@ -589,12 +692,13 @@
 +    echo "requested=$pkg monkey_rc=$monkey_rc focus=$LAST_LAUNCH_FOCUS focus_pkg=$focus_pkg valid=$([ "$LAST_LAUNCH_RC" -eq 0 ] && echo 1 || echo 0)" >> "$RUN_DIR/logs/launch.log"
 +    return "$LAST_LAUNCH_RC"
 +}
- 
+
  sample_once() {
      stage="$1"
-@@ -50,21 +103,31 @@     } >> "$RUN_DIR/frame.log" 2>&1
+@@ -50,21 +103,31 @@
+     } >> "$RUN_DIR/frame.log" 2>&1
  }
- 
+
 -launch_app() {
 -    pkg="$1"
 -    [ -n "$pkg" ] || return 0
@@ -632,7 +736,8 @@
      start=$(date +%s)
      while :; do
          now=$(date +%s)
-@@ -87,16 +150,24 @@ if [ "$MODE" = stage ]; then
+@@ -87,16 +150,24 @@
+ if [ "$MODE" = stage ]; then
      run_stage "$STAGE_NAME" "${STAGE_SEC:-30}" ""
  else
 +    APP_A_RUN_PACKAGE=$(select_launchable "$APP_A_PACKAGE" "" 2>/dev/null)
@@ -650,7 +755,7 @@
 +    run_stage app_a "$APP_A_SEC" "$APP_A_RUN_PACKAGE"
 +    run_stage app_b "$APP_B_SEC" "$APP_B_RUN_PACKAGE"
  fi
- 
+
  capture_logcat "$RUN_DIR/logs/logcat.txt"
 +echo "invalid_stages=${INVALID_STAGES:-none}" >> "$RUN_DIR/metadata.txt"
  echo "end=$(ts)" >> "$RUN_DIR/metadata.txt"
@@ -659,7 +764,10 @@
  rm -f "$DATA_DIR/run.pid" 2>/dev/null
  echo "$RUN_DIR"
 +[ -z "$INVALID_STAGES" ] || exit 3
-\n--- R5/scripts/stack_probe.sh+++ R6/scripts/stack_probe.sh@@ -32,12 +32,50 @@             /sys/kernel/fpsgo/fbt/rescue_enable; do
+--- R5/scripts/stack_probe.sh
++++ R6/scripts/stack_probe.sh
+@@ -32,12 +32,50 @@
+             /sys/kernel/fpsgo/fbt/rescue_enable; do
              if [ -e "$p" ]; then echo "$p=$(cat "$p" 2>/dev/null)"; else echo "$p=MISSING"; fi
          done
 +        echo "=== gpu/ddr/ufs observation nodes ==="
@@ -709,4 +817,3 @@
              done
          done
          echo "=== resource line ==="
-\n

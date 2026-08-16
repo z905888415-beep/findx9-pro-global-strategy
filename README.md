@@ -1,6 +1,6 @@
 # Find X9 Pro Global Strategy R6
 
-针对 MTK 三簇 Android 设备的 KernelSU/Magisk 模块。R5 的目标不是把 12GB 伪装成更大内存，而是把前台调度、场景策略、内存回收和厂商性能服务连接成一套可观测、可回滚的策略。
+针对 MTK 三簇 Android 设备的 KernelSU/Magisk 模块。R6 的目标不是把 12GB 伪装成更大内存，而是把前台调度、场景策略、内存回收和厂商性能服务连接成一套可观测、可回滚的策略。
 
 ## 一眼看懂的对比
 
@@ -35,7 +35,7 @@
 
 ## 安装与回滚
 
-1. 在 KernelSU/SukiSU UI 安装 `FindX9ProGlobalStrategy-1.1.0-r6-final2.zip`。
+1. 在 KernelSU/SukiSU UI 安装 `FindX9ProGlobalStrategy-1.1.0-r6-final4.zip`。
 2. 重启后执行：
 
    ```sh
@@ -51,7 +51,7 @@
 ## 目录
 
 - `FindX9ProGlobalStrategy/`：模块源码
-- `FindX9ProGlobalStrategy-1.1.0-r6-final2.zip`：可安装包
+- `FindX9ProGlobalStrategy-1.1.0-r6-final4.zip`：可安装包
 - `FindX9ProGlobalStrategy-r6.patch`：相对 R5 候选的差分
 - `scripts/app_sweep.sh`：全量 APP 内存留存/回收扫描器
 - `docs/COMPARISON.md`：详细对比表和边界
@@ -65,4 +65,7 @@
 - `thermald`、`thermal_core`：`running`。
 - 设备验证：R6 shell syntax PASS；短时桌面→相机→抖音→微信切换 5/5 聚焦 PASS。
 - GPU/DDR：`gpu_info=29308,1716000,260000`、`dram_data_rate=1536`、`CURR_DRAM_OPP=8`（只读观测）。
-- R6 package SHA-256：`6ECE5FE7ED33EE0F334616472746A2E922875F04F1A39BA8B9705DCA3115C0DC`。
+- 全量应用扫测：115 个可启动包；50 PASS、44 PSI-only、17 reclaim、4 focus fail；最低 MemAvailable 约 2.96GB，最高单 APP PSS 约 1.98GB。
+- 留存链：连续切换到第 9 个 APP 时首次出现 reclaim/PSI 边界，前 8 个仍存活且约 4.28GB MemAvailable，OOM 计数未增加。
+- A/B：基线、候选、自动回滚均为 0；顺序运行候选段出现一次 OOM 计数增量，因此 R6 包已验证但候选策略暂不自动激活。
+- R6 package SHA-256：`0BC76BEC87287BD2D4CD70C088DD6D2D7000E9B8692D0886019B117984FF9428`。

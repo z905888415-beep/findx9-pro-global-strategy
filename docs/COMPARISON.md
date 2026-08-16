@@ -73,11 +73,15 @@ GPU/DDR 只读取已知节点；R6 实机已确认并读取：
 pre → launch → active hold → return to launcher → force-stop
 ```
 
-每个包记录 PSS、MemAvailable、SwapFree、PSI memory、ZRAM 使用率、pgscan、pswpout、OOM kill 计数和焦点校验。报告按最高 PSS、最低 MemAvailable 和 `MEM_PRESSURE/FOCUS_FAIL` 排名；扫描本身不改调度策略。
+每个包记录 PSS、MemAvailable、SwapFree、PSI memory、ZRAM 使用率、pgscan、pswpout、OOM kill 计数和焦点校验。报告把真实回收/内存阈值标为 `RECLAIM_PRESSURE`，把没有低 MemAvailable 或 reclaim 证据的瞬时 PSI 标为 `PSI_SPIKE`，并单独标出 `FOCUS_FAIL`；扫描本身不改调度策略。
 
 实机 inventory 已确认 117 个 launcher activities、115 个 package、3 个 disabled package；3 包 smoke 扫描中最高 PSS 约 759 MB，未触发内存压力阈值。
 
+完整扫测结果（未修改调度节点）：115 个包中，50 个为 PASS，44 个为仅 PSI 瞬时峰值，17 个出现 reclaim 证据，4 个为焦点校验失败。最低 MemAvailable 约 2.96GB，最高单 APP PSS 约 1.98GB；因此单 APP 扫描没有把物理内存耗尽。
+
 `--chain` 模式不在每个包后 force-stop，而是连续切换并记录仍存活的后台包数量、留存 PSS 和首次触发阈值的位置；这样可以把“单个 APP 占用”和“多 APP 留存极限”分开。
+
+完整留存链在第 9 个 APP 首次触发 reclaim/PSI 边界；第 9 行仍有 8 个前序 APP 存活、约 1.09GB 留存 PSS、约 4.28GB MemAvailable、约 9.71% ZRAM 使用率，OOM 计数仍为 3。这个边界更接近回收/厂商策略仲裁，而不是 12GB 物理容量上限。
 
 ## 6. A/B 与回滚
 
@@ -88,15 +92,17 @@ rollback:  恢复所有保存节点
 restore:   恢复原有 global 运行态
 ```
 
-R5 完整执行结果：
+R6 完整执行结果：
 
 | 项目 | 结果 |
 |---|---:|
 | baseline exit status | 0 |
 | candidate exit status | 0 |
 | candidate rollback exit status | 0 |
-| old profile reapply exit status | 0 |
+| explicit staged rollback exit status | 0 |
 | thermal services | running |
+
+顺序 A/B 的候选段最低 MemAvailable 约 3.13GB，对照段约 3.39GB；候选段 OOM 计数从 3 增到 4。这个 A/B 没有在两段之间重启，属于执行与回滚验证，不作为“候选性能已改善”的独立证据；候选策略保持手动激活，后续应在重启隔离条件下复测。
 
 ## 6. 边界
 

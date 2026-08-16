@@ -17,6 +17,7 @@ RETURN_WAIT_SEC=${APP_SWEEP_RETURN_WAIT_SEC:-2}
 MAX_APPS=${APP_SWEEP_MAX_APPS:-0}
 USER_ONLY=${APP_SWEEP_USER_ONLY:-0}
 FAST_MODE=${APP_SWEEP_FAST:-1}
+CHAIN_RECLAIM_DELTA=${APP_SWEEP_CHAIN_RECLAIM_DELTA:-4096}
 COMPONENTS_FILE="$OUT_DIR/launcher_components.txt"
 PACKAGES_FILE="$OUT_DIR/packages.txt"
 DISABLED_FILE="$OUT_DIR/disabled.txt"
@@ -138,7 +139,8 @@ summarize() {
     awk -F '\t' -v low_mem="${MEM_AVAILABLE_LOW_KB:-1048576}" \
         -v low_swap="${SWAP_FREE_LOW_KB:-524288}" \
         -v high_psi="${PSI_MEM_FULL_HIGH:-0.5}" \
-        -v high_zram="${ZRAM_USED_PCT_HIGH:-75}" '
+        -v high_zram="${ZRAM_USED_PCT_HIGH:-75}" \
+        -v high_reclaim="${RECLAIM_DELTA_HIGH:-64}" '
         NR == 1 {next}
         function n(v) {return v ~ /^[0-9]+([.][0-9]+)?$/}
         {
@@ -159,7 +161,8 @@ summarize() {
             delta_oom=(n(last_oom) && n(pre_oom)) ? last_oom-pre_oom : "NA"
             status="PASS"
             if (launch_rc != 0 || launch_valid != 1) status="FOCUS_FAIL"
-            if ((have_mem && min_mem < low_mem) || (have_swap && min_swap < low_swap) || max_psi > high_psi || max_zram > high_zram) status="MEM_PRESSURE"
+            if ((have_mem && min_mem < low_mem) || (have_swap && min_swap < low_swap) || max_zram > high_zram || (n(delta_scan) && delta_scan > high_reclaim) || (n(delta_oom) && delta_oom > 0)) status="RECLAIM_PRESSURE"
+            else if (max_psi > high_psi) status="PSI_SPIKE"
             printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", \
                 $3, $4, launch_rc, launch_focus, max_pss+0, min_mem+0, min_swap+0, max_psi+0, max_zram+0, delta_swap, delta_scan, delta_out, status
         }
@@ -279,6 +282,7 @@ chain_sweep() {
     count=0
     limit_at=0
     baseline_oom=''
+    baseline_scan=''
     total=$(wc -l < "$PACKAGES_FILE" 2>/dev/null)
     log "CHAIN start packages=$total hold_sec=${CHAIN_HOLD_SEC:-1} stop_on_pressure=${CHAIN_STOP_ON_PRESSURE:-1}"
     while read -r pkg; do
@@ -290,7 +294,7 @@ chain_sweep() {
         [ "$MAX_APPS" -gt 0 ] 2>/dev/null && [ "$count" -ge "$MAX_APPS" ] && break
         count=$((count + 1))
         alive_before=$(chain_count_alive "$chain_packages")
-        monkey -p "$pkg" > "$OUT_DIR/chain_monkey.log" 2>&1
+        monkey -p "$pkg" 1 > "$OUT_DIR/chain_monkey.log" 2>&1
         launch_rc=$?
         sleep "${CHAIN_HOLD_SEC:-1}"
         if [ "$FAST_MODE" = 1 ]; then metric=$(fast_metric_line); else metric=$(sh "$SCRIPT_DIR/metrics.sh" --line 2>/dev/null | head -n 1); fi
@@ -309,15 +313,18 @@ chain_sweep() {
         pgscan=$(metric_field "$metric" pgscan_direct)
         oom=$(metric_field "$metric" oom_kill)
         [ -n "$baseline_oom" ] || baseline_oom="$oom"
+        [ -n "$baseline_scan" ] || baseline_scan="$pgscan"
         status=CONTINUE
         if [ "$launch_rc" -ne 0 ] || [ "$focus_valid" -ne 1 ]; then status=FOCUS_FAIL; fi
         if (num "$mem" && [ "$mem" -lt "${MEM_AVAILABLE_LOW_KB:-1048576}" ]) \
             || (num "$swap" && [ "$swap" -lt "${SWAP_FREE_LOW_KB:-524288}" ]) \
-            || (num "$psi_full" && awk -v a="$psi_full" -v b="${PSI_MEM_FULL_HIGH:-0.5}" 'BEGIN {exit !(a > b)}') \
             || (num "$zram" && awk -v a="$zram" -v b="${ZRAM_USED_PCT_HIGH:-75}" 'BEGIN {exit !(a > b)}') \
+            || (num "$pgscan" && num "$baseline_scan" && [ "$pgscan" -gt "$baseline_scan" ] && [ $((pgscan - baseline_scan)) -gt "$CHAIN_RECLAIM_DELTA" ] && num "$psi_full" && awk -v a="$psi_full" -v b="${PSI_MEM_FULL_HIGH:-0.5}" 'BEGIN {exit !(a > b)}') \
             || (num "$oom" && num "$baseline_oom" && [ "$oom" -gt "$baseline_oom" ]); then
             status=LIMIT_REACHED
             [ "$limit_at" -eq 0 ] && limit_at="$count"
+        elif num "$psi_full" && awk -v a="$psi_full" -v b="${PSI_MEM_FULL_HIGH:-0.5}" 'BEGIN {exit !(a > b)}'; then
+            status=PSI_SPIKE
         fi
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$count" "$pkg" "$component" "$launch_rc" "$focus_pkg" "$focus_valid" \

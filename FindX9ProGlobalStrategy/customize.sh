@@ -2,7 +2,7 @@
 
 ui_print "*******************************"
 ui_print " Find X9 Pro Performance Kit"
-ui_print " Global Strategy 1.0 - MTK Adaptive Bridge"
+ui_print " Global Strategy R6 - MTK Adaptive Bridge"
 ui_print " No optimizer is enabled until applied"
 ui_print "*******************************"
 

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 
-# Global Strategy 1.0 controller for PLG110.
+# Global Strategy R6 controller for the MTK three-cluster target.
 # It maps actual policy nodes, classifies scenes, observes FPSGO/MBrain/ORMS,
 # protects memory under reclaim pressure, and restores every touched node.
 
@@ -18,6 +18,12 @@ log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE";
 die() { echo "optimizer: $*" >&2; log "ERROR $*"; exit 1; }
 root_required() { [ "$(id -u 2>/dev/null)" = "0" ] || die 'root is required'; }
 valid_number() { printf '%s' "$1" | grep -Eq '^[0-9]+([.][0-9]+)?$'; }
+normalize_profile() {
+    case "$1" in
+        global) printf '%s' 'global_strategy' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
 
 save_original() {
     path="$1"
@@ -54,7 +60,7 @@ save_targets() {
 }
 
 load_profile() {
-    profile="$1"
+    profile=$(normalize_profile "$1")
     PROFILE_FILE="$MODDIR/config/$profile.conf"
     [ -f "$PROFILE_FILE" ] || die "unknown profile=$profile"
     . "$PROFILE_FILE"
@@ -125,15 +131,17 @@ restore_all() {
 case "$1" in
     --apply)
         NO_DAEMON="${3:-}"
-        apply_profile "${2:-global_strategy}"
-        echo "global strategy applied: ${2:-global_strategy}"
+        profile_arg=$(normalize_profile "${2:-global_strategy}")
+        apply_profile "$profile_arg"
+        echo "global strategy applied: $profile_arg"
         ;;
     --restore)
         restore_all
         ;;
     --daemon)
-        load_profile "${2:-global_strategy}"
-        exec sh "$SCRIPT_DIR/global_controller.sh" --daemon "${2:-global_strategy}"
+        profile_arg=$(normalize_profile "${2:-global_strategy}")
+        load_profile "$profile_arg"
+        exec sh "$SCRIPT_DIR/global_controller.sh" --daemon "$profile_arg"
         ;;
     *)
         echo "usage: $0 --apply global_strategy [--no-daemon] | --restore | --daemon global_strategy" >&2
