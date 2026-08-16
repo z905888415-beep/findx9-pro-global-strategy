@@ -77,6 +77,8 @@ pre → launch → active hold → return to launcher → force-stop
 
 实机 inventory 已确认 117 个 launcher activities、115 个 package、3 个 disabled package；3 包 smoke 扫描中最高 PSS 约 759 MB，未触发内存压力阈值。
 
+`--chain` 模式不在每个包后 force-stop，而是连续切换并记录仍存活的后台包数量、留存 PSS 和首次触发阈值的位置；这样可以把“单个 APP 占用”和“多 APP 留存极限”分开。
+
 ## 6. A/B 与回滚
 
 ```text

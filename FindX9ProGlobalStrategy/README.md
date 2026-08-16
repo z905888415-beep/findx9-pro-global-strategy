@@ -62,6 +62,9 @@ used to select the scene and guard CPU boosts.
 
    For a short smoke test use `APP_SWEEP_MAX_APPS=8`; the full run writes a
    TSV summary and ranked report under `/data/adb/FindX9ProOptimizer/app_sweep/`.
+   To measure the recents-retention limit without force-stopping between
+   launches, run `app_sweep.sh --chain`; the chain stops at the first configured
+   memory/reclaim threshold and then cleans up the packages it launched.
 
 The first A/B run should compare stock/smooth against `global_strategy` with
 frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records. A run

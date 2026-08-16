@@ -248,8 +248,109 @@ run_sweep() {
     cat "$REPORT_FILE"
 }
 
+chain_count_alive() {
+    file="$1"
+    count=0
+    while read -r pkg; do
+        [ -n "$pkg" ] || continue
+        [ -n "$(pidof "$pkg" 2>/dev/null)" ] && count=$((count + 1))
+    done < "$file"
+    echo "$count"
+}
+
+chain_pss_sum() {
+    file="$1"
+    total=0
+    while read -r pkg; do
+        [ -n "$pkg" ] || continue
+        value=$(pss_sum "$pkg")
+        num "$value" && total=$((total + value))
+    done < "$file"
+    echo "$total"
+}
+
+chain_sweep() {
+    collect_packages
+    chain_file="$OUT_DIR/chain.tsv"
+    chain_packages="$OUT_DIR/chain_packages.txt"
+    chain_report="$OUT_DIR/chain_report.txt"
+    printf 'seq\tpackage\tcomponent\tlaunch_rc\tfocus_pkg\tfocus_valid\tapp_pss_kb\tretained_alive_before\tretained_alive_after\tretained_pss_kb\tmem_available_kb\tswap_free_kb\tpsi_mem_full\tzram_used_pct\tpswpout\tpgscan_direct\toom_kill\tstatus\n' > "$chain_file"
+    : > "$chain_packages"
+    count=0
+    limit_at=0
+    baseline_oom=''
+    total=$(wc -l < "$PACKAGES_FILE" 2>/dev/null)
+    log "CHAIN start packages=$total hold_sec=${CHAIN_HOLD_SEC:-1} stop_on_pressure=${CHAIN_STOP_ON_PRESSURE:-1}"
+    while read -r pkg; do
+        [ -n "$pkg" ] || continue
+        grep -Fqx "$pkg" "$DISABLED_FILE" 2>/dev/null && { log "CHAIN skip disabled package=$pkg"; continue; }
+        csv_has "${APP_SWEEP_EXCLUDE_PACKAGES:-}" "$pkg" && { log "CHAIN skip excluded package=$pkg"; continue; }
+        component=$(component_for "$pkg")
+        [ -n "$component" ] || continue
+        [ "$MAX_APPS" -gt 0 ] 2>/dev/null && [ "$count" -ge "$MAX_APPS" ] && break
+        count=$((count + 1))
+        alive_before=$(chain_count_alive "$chain_packages")
+        monkey -p "$pkg" > "$OUT_DIR/chain_monkey.log" 2>&1
+        launch_rc=$?
+        sleep "${CHAIN_HOLD_SEC:-1}"
+        if [ "$FAST_MODE" = 1 ]; then metric=$(fast_metric_line); else metric=$(sh "$SCRIPT_DIR/metrics.sh" --line 2>/dev/null | head -n 1); fi
+        focus_value=$(get_focus)
+        focus_pkg=$(printf '%s' "$focus_value" | cut -d/ -f1)
+        [ -n "$focus_pkg" ] || focus_pkg=NA
+        focus_valid=0
+        [ "$focus_pkg" = "$pkg" ] && focus_valid=1
+        alive_after=$(chain_count_alive "$chain_packages")
+        retained_pss=$(chain_pss_sum "$chain_packages")
+        mem=$(metric_field "$metric" mem_available_kb)
+        swap=$(metric_field "$metric" swap_free_kb)
+        psi_full=$(metric_field "$metric" psi_mem_full)
+        zram=$(metric_field "$metric" zram_used_pct)
+        pswpout=$(metric_field "$metric" pswpout)
+        pgscan=$(metric_field "$metric" pgscan_direct)
+        oom=$(metric_field "$metric" oom_kill)
+        [ -n "$baseline_oom" ] || baseline_oom="$oom"
+        status=CONTINUE
+        if [ "$launch_rc" -ne 0 ] || [ "$focus_valid" -ne 1 ]; then status=FOCUS_FAIL; fi
+        if (num "$mem" && [ "$mem" -lt "${MEM_AVAILABLE_LOW_KB:-1048576}" ]) \
+            || (num "$swap" && [ "$swap" -lt "${SWAP_FREE_LOW_KB:-524288}" ]) \
+            || (num "$psi_full" && awk -v a="$psi_full" -v b="${PSI_MEM_FULL_HIGH:-0.5}" 'BEGIN {exit !(a > b)}') \
+            || (num "$zram" && awk -v a="$zram" -v b="${ZRAM_USED_PCT_HIGH:-75}" 'BEGIN {exit !(a > b)}') \
+            || (num "$oom" && num "$baseline_oom" && [ "$oom" -gt "$baseline_oom" ]); then
+            status=LIMIT_REACHED
+            [ "$limit_at" -eq 0 ] && limit_at="$count"
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$count" "$pkg" "$component" "$launch_rc" "$focus_pkg" "$focus_valid" \
+            "$(pss_sum "$pkg")" "$alive_before" "$alive_after" "$retained_pss" \
+            "$mem" "$swap" "$psi_full" "$zram" "$pswpout" "$pgscan" "$oom" "$status" >> "$chain_file"
+        echo "$pkg" >> "$chain_packages"
+        log "CHAIN app=$count package=$pkg status=$status mem_available_kb=$mem swap_free_kb=$swap retained_alive=$alive_after retained_pss_kb=$retained_pss"
+        [ "$status" = LIMIT_REACHED ] && [ "${CHAIN_STOP_ON_PRESSURE:-1}" = 1 ] && break
+    done < "$PACKAGES_FILE"
+    input keyevent 3 >/dev/null 2>&1
+    if [ "${CHAIN_CLEANUP:-1}" = 1 ]; then
+        while read -r pkg; do [ -n "$pkg" ] && am force-stop "$pkg" >/dev/null 2>&1; done < "$chain_packages"
+    fi
+    {
+        echo "App retention chain report"
+        echo "run_dir=$OUT_DIR"
+        echo "generated=$(ts)"
+        echo "tested=$count"
+        echo "limit_reached_at=$limit_at"
+        echo
+        echo "=== chain ==="
+        cat "$chain_file"
+        echo
+        echo "=== first limit rows ==="
+        awk -F '\t' 'NR == 1 || $18 == "LIMIT_REACHED"' "$chain_file"
+    } > "$chain_report"
+    log "CHAIN complete tested=$count limit_reached_at=$limit_at report=$chain_report"
+    cat "$chain_report"
+}
+
 case "$1" in
     --inventory) inventory ;;
     --run|"") run_sweep ;;
-    *) echo "usage: $0 --inventory | --run" >&2; exit 2 ;;
+    --chain) chain_sweep ;;
+    *) echo "usage: $0 --inventory | --run | --chain" >&2; exit 2 ;;
 esac

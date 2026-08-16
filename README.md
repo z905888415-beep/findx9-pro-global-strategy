@@ -14,7 +14,7 @@
 | 内存回收 | 固定修改 swappiness 不能反映 PSI、ZRAM 和 reclaim 压力 | 综合 MemAvailable、SwapFree、PSI、ZRAM、camera PSS、pgscan_direct；连续阈值后才进入保护 | `NORMAL` / `RECLAIM_STORM` 状态机 |
 | GPU / DDR / UFS | 卡顿来源可能是 GPU、内存带宽或 I/O，不能只看 CPU | 分类为 `GPU_BOUND`、`IO_BOUND`、`CPU_BOUND`、`BALANCED`；读取 MTK thermal GPU、DDR、DVFSRC、UFS monitor 和 sdc | 实机读到 `gpu_info`、`dram_data_rate`、`CURR_*_OPP`、UFS counters、`sdc` ticks |
 | 应用切换测试 | 测试包可能 disabled 或启动后焦点仍停在相机 | 解析可启动 activity，启动后验证 focused package；失败阶段退出 3 | R6 smoke 5/5 阶段聚焦 PASS |
-| 全量应用内存 | 单一相机链路不能定位所有 APP 的 PSS/回收边界 | `app_sweep.sh` 扫描全部 launchable package，记录 active/return/force-stop 四个点并排名 | 实机 inventory：117 activities、115 packages、3 disabled |
+| 全量应用内存 | 单一相机链路不能定位所有 APP 的 PSS/回收边界 | `app_sweep.sh` 扫描全部 launchable package，记录 active/return/force-stop 四个点并排名；`--chain` 测试不 force-stop 的留存链 | 实机 inventory：117 activities、115 packages、3 disabled |
 | 线程落核 | 只看 policy 频率无法确认 UI/相机是否跑错核 | stack probe 只读记录 RenderThread、SurfaceFlinger、camera/HAL、Binder 进程的 cpuset 与 allowed list | 进入每个场景快照，不改全局 cpuset |
 | 温控 | 温控不是卡顿优化对象 | 保留 thermald、thermal_core 和硬件温控边界 | 实机均为 `running` |
 | 回滚 | 修改 sysfs 后容易遗留状态 | 保存原值，候选结束自动恢复；失败路径也执行回滚 | A/B 基线与候选均退出 0 |
@@ -35,7 +35,7 @@
 
 ## 安装与回滚
 
-1. 在 KernelSU/SukiSU UI 安装 `FindX9ProGlobalStrategy-1.1.0-r6-final.zip`。
+1. 在 KernelSU/SukiSU UI 安装 `FindX9ProGlobalStrategy-1.1.0-r6-final2.zip`。
 2. 重启后执行：
 
    ```sh
@@ -51,7 +51,7 @@
 ## 目录
 
 - `FindX9ProGlobalStrategy/`：模块源码
-- `FindX9ProGlobalStrategy-1.1.0-r6-final.zip`：可安装包
+- `FindX9ProGlobalStrategy-1.1.0-r6-final2.zip`：可安装包
 - `FindX9ProGlobalStrategy-r6.patch`：相对 R5 候选的差分
 - `scripts/app_sweep.sh`：全量 APP 内存留存/回收扫描器
 - `docs/COMPARISON.md`：详细对比表和边界
@@ -65,4 +65,4 @@
 - `thermald`、`thermal_core`：`running`。
 - 设备验证：R6 shell syntax PASS；短时桌面→相机→抖音→微信切换 5/5 聚焦 PASS。
 - GPU/DDR：`gpu_info=29308,1716000,260000`、`dram_data_rate=1536`、`CURR_DRAM_OPP=8`（只读观测）。
-- R6 package SHA-256：`DFD8462DA7718C07D5F75DFEA3CC24F91922AB61B6BE184DEC3CC1E0F6607D4F`。
+- R6 package SHA-256：`6ECE5FE7ED33EE0F334616472746A2E922875F04F1A39BA8B9705DCA3115C0DC`。
