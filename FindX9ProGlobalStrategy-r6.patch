@@ -48,7 +48,7 @@
 +frame time, jank, PSI, ZRAM, PSS, GPU, DDR, UFS and temperature records. A run
 +with a failed focus validation exits with status 3 and lists the invalid stage
 +in `metadata.txt`.
-\n--- R5/scripts/app_sweep.sh+++ R6/scripts/app_sweep.sh@@ -0,0 +1,232 @@+#!/system/bin/sh
+\n--- R5/scripts/app_sweep.sh+++ R6/scripts/app_sweep.sh@@ -0,0 +1,255 @@+#!/system/bin/sh
 +
 +# Read-only memory-retention sweep for every launchable package. It launches
 +# apps only to measure focus, PSS, reclaim and post-switch retention; it does
@@ -66,6 +66,7 @@
 +RETURN_WAIT_SEC=${APP_SWEEP_RETURN_WAIT_SEC:-2}
 +MAX_APPS=${APP_SWEEP_MAX_APPS:-0}
 +USER_ONLY=${APP_SWEEP_USER_ONLY:-0}
++FAST_MODE=${APP_SWEEP_FAST:-1}
 +COMPONENTS_FILE="$OUT_DIR/launcher_components.txt"
 +PACKAGES_FILE="$OUT_DIR/packages.txt"
 +DISABLED_FILE="$OUT_DIR/disabled.txt"
@@ -134,15 +135,37 @@
 +    echo "$total"
 +}
 +
++fast_metric_line() {
++    zram_pct=0
++    if [ -f /sys/block/zram0/mm_stat ] && [ -f /sys/block/zram0/disksize ]; then
++        set -- $(cat /sys/block/zram0/mm_stat 2>/dev/null)
++        zram_used=${3:-0}
++        zram_disk=$(cat /sys/block/zram0/disksize 2>/dev/null)
++        zram_pct=$(awk -v used="$zram_used" -v disk="$zram_disk" 'BEGIN {if (disk > 0) printf "%.2f", used * 100 / disk; else print 0}')
++    fi
++    echo "mem_available_kb=$(get_meminfo_value MemAvailable) swap_free_kb=$(get_meminfo_value SwapFree) psi_mem_some=$(get_psi_avg10 some) psi_mem_full=$(get_psi_avg10 full) pswpout=$(get_vmstat_value pswpout) pgscan_direct=$(get_vmstat_value pgscan_direct) oom_kill=$(get_vmstat_value oom_kill) zram_used_pct=$zram_pct"
++}
++
 +sample() {
 +    phase="$1"
 +    pkg="$2"
 +    component="$3"
 +    launch_rc="$4"
 +    expected="$5"
-+    metric=$(sh "$SCRIPT_DIR/metrics.sh" --line 2>/dev/null | head -n 1)
-+    focus_value=$(get_focus)
-+    focus_pkg=$(printf '%s' "$focus_value" | cut -d/ -f1)
++    if [ "$FAST_MODE" = 1 ]; then
++        metric=$(fast_metric_line)
++    else
++        metric=$(sh "$SCRIPT_DIR/metrics.sh" --line 2>/dev/null | head -n 1)
++    fi
++    focus_value=''
++    focus_pkg=NA
++    case "$phase" in
++        pre|launch|post_return)
++            focus_value=$(get_focus)
++            focus_pkg=$(printf '%s' "$focus_value" | cut -d/ -f1)
++            [ -n "$focus_pkg" ] || focus_pkg=NA
++            ;;
++    esac
 +    focus_valid=NA
 +    [ "$phase" = launch ] && {
 +        [ "$focus_pkg" = "$expected" ] && focus_valid=1 || focus_valid=0
@@ -251,8 +274,8 @@
 +        csv_has "${APP_SWEEP_EXCLUDE_PACKAGES:-}" "$pkg" && { log "SKIP excluded package=$pkg"; continue; }
 +        component=$(component_for "$pkg")
 +        [ -n "$component" ] || { log "SKIP no_component package=$pkg"; continue; }
++        [ "$MAX_APPS" -gt 0 ] 2>/dev/null && [ "$count" -ge "$MAX_APPS" ] && break
 +        count=$((count + 1))
-+        [ "$MAX_APPS" -gt 0 ] 2>/dev/null && [ "$count" -gt "$MAX_APPS" ] && break
 +        log "APP $count package=$pkg component=$component"
 +        run_one "$pkg" "$component" "$count"
 +    done < "$PACKAGES_FILE"
